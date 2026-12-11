@@ -1,0 +1,229 @@
+"""Authenticated REST API for cluster telemetry and experiment jobs."""
+
+import hmac
+import json
+import os
+from pathlib import Path
+from typing import Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .cli import cluster_status, refresh_job, run_next_job
+from .assets import AssetRegistry
+from .jobs import JobQueue
+from .experiments import compare_experiments
+from .lifecycle import CleanupManager
+
+
+class JobSubmission(BaseModel):
+    name: str
+    command: list[str]
+    working_directory: str
+    env: dict[str, str] = Field(default_factory=dict)
+    resources: dict = Field(default_factory=dict)
+    project: Optional[str] = None
+    git_revision: Optional[str] = None
+    seed: Optional[int] = None
+    inputs: list[str] = Field(default_factory=list)
+    outputs: list[str] = Field(default_factory=list)
+    depends_on: list[str] = Field(default_factory=list)
+
+
+class AssetRegistration(BaseModel):
+    asset_type: str
+    sha256: str
+    size_bytes: int
+    canonical_path: str
+    original_path: Optional[str] = None
+    project_id: Optional[str] = None
+    experiment_id: Optional[str] = None
+    git_revision: Optional[str] = None
+    dataset_version: Optional[str] = None
+    dependencies: list[str] = Field(default_factory=list)
+    pinned: bool = False
+    retention_class: str = "standard"
+    backup_status: str = "unknown"
+
+
+class CleanupApproval(BaseModel):
+    plan_id: str
+    confirmation: str
+
+
+def create_app(config_path=None, queue=None):
+    path = Path(config_path or os.environ.get("MULTISERVER_CONFIG", ""))
+    if not str(path):
+        raise ValueError("MULTISERVER_CONFIG or config_path is required")
+    config = json.loads(path.read_text())
+    database = config.get(
+        "task_database",
+        os.environ.get("MULTISERVER_DATABASE", str(Path.home() / ".local/share/multiserver/jobs.sqlite3")),
+    )
+    job_queue = queue or JobQueue(database)
+    registry = AssetRegistry(database)
+    cleanup_roots = config.get("managed_cache_roots", [])
+    cleanup = CleanupManager(
+        database, cleanup_roots, config.get("cleanup_retention_days", 30),
+        config.get("cleanup_plan_dir"),
+    ) if cleanup_roots else None
+    app = FastAPI(title="MultiServer API", version="0.1.0")
+    app.state.config = config
+    app.state.queue = job_queue
+    app.state.assets = registry
+    app.state.cleanup = cleanup
+    dashboard = Path(__file__).with_name("dashboard")
+    app.mount("/dashboard", StaticFiles(directory=dashboard), name="dashboard")
+
+    @app.get("/")
+    def dashboard_home():
+        return FileResponse(dashboard / "index.html")
+
+    def authorize(required_scope):
+        def dependency(authorization=Header(default=None)):
+            expected = os.environ.get("MULTISERVER_{}_TOKEN".format(required_scope.upper()))
+            if not expected:
+                raise HTTPException(status_code=503, detail="API token is not configured")
+            scheme, _, token = (authorization or "").partition(" ")
+            if scheme.lower() != "bearer" or not hmac.compare_digest(token, expected):
+                raise HTTPException(status_code=401, detail="Invalid bearer token")
+        return dependency
+
+    read_access = authorize("read")
+    write_access = authorize("write")
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok"}
+
+    @app.get("/api/cluster", dependencies=[Depends(read_access)])
+    def get_cluster():
+        return cluster_status(config)
+
+    @app.post("/api/storage/cleanup/preview", dependencies=[Depends(write_access)])
+    def preview_storage_cleanup():
+        if cleanup is None:
+            raise HTTPException(status_code=409, detail="managed_cache_roots are not configured")
+        return cleanup.preview()
+
+    @app.post("/api/storage/cleanup/apply", dependencies=[Depends(write_access)])
+    def apply_storage_cleanup(approval: CleanupApproval):
+        if cleanup is None:
+            raise HTTPException(status_code=409, detail="managed_cache_roots are not configured")
+        try:
+            return cleanup.apply(approval.plan_id, approval.confirmation)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.get("/api/jobs", dependencies=[Depends(read_access)])
+    def list_jobs(state=None, limit=100):
+        try:
+            jobs = job_queue.list(state=state, limit=limit)
+            return [refresh_job(config, job_queue, job) for job in jobs]
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/experiments/compare", dependencies=[Depends(read_access)])
+    def compare_recorded_experiments(experiment_ids: list[str]):
+        try:
+            return compare_experiments(experiment_ids, config, job_queue, registry)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/assets", dependencies=[Depends(read_access)])
+    def search_assets(query=None, asset_type=None, project_id=None, pinned=None, limit=100):
+        try:
+            return registry.search(query, asset_type, project_id, pinned, limit)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/assets/{asset_id}", dependencies=[Depends(read_access)])
+    def get_asset(asset_id):
+        try:
+            return registry.get(asset_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/assets", status_code=201, dependencies=[Depends(write_access)])
+    def register_asset(asset: AssetRegistration):
+        values = asset.model_dump() if hasattr(asset, "model_dump") else asset.dict()
+        try:
+            return registry.register(values)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.post("/api/assets/{asset_id}/pin", dependencies=[Depends(write_access)])
+    def pin_asset(asset_id, pinned=True):
+        try:
+            return registry.pin(asset_id, pinned=pinned)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/jobs/{job_id}", dependencies=[Depends(read_access)])
+    def get_job(job_id):
+        try:
+            return refresh_job(config, job_queue, job_queue.get(job_id))
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/jobs", status_code=201, dependencies=[Depends(write_access)])
+    def submit_job(submission: JobSubmission):
+        values = submission.model_dump() if hasattr(submission, "model_dump") else submission.dict()
+        return job_queue.submit(values)
+
+    @app.post("/api/jobs/schedule", dependencies=[Depends(write_access)])
+    def schedule_job():
+        return job_queue.reserve_next(cluster_status(config))
+
+    @app.post("/api/jobs/run-next", dependencies=[Depends(write_access)])
+    def execute_next_job():
+        return run_next_job(config, job_queue)
+
+    @app.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(write_access)])
+    def cancel_job(job_id):
+        try:
+            job = job_queue.get(job_id)
+            if job["state"] == "running":
+                node = config["nodes"].get(job["assigned_node"])
+                if not node or not node.get("ssh_host"):
+                    raise HTTPException(status_code=409, detail="Assigned node is not configured")
+                from .cli import call_endpoint
+                return call_endpoint(
+                    node["ssh_host"], "cancel_job",
+                    state_path=job["remote_state_path"],
+                )
+            return job_queue.cancel(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.post("/api/jobs/{job_id}/retry", status_code=201, dependencies=[Depends(write_access)])
+    def retry_job(job_id):
+        try:
+            return job_queue.retry(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.get("/api/jobs/{job_id}/logs", dependencies=[Depends(read_access)])
+    def get_logs(job_id):
+        try:
+            job = job_queue.get(job_id)
+            node = config["nodes"].get(job["assigned_node"])
+            if not node or not job.get("log_path"):
+                raise HTTPException(status_code=409, detail="Job has no remote log")
+            from .cli import call_endpoint
+            return call_endpoint(node["ssh_host"], "job_logs", log_path=job["log_path"])
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    return app
+
+
+def main():
+    import uvicorn
+    uvicorn.run("multiserver.api:app", host=os.environ.get("MULTISERVER_API_HOST", "127.0.0.1"),
+                port=int(os.environ.get("MULTISERVER_API_PORT", "8765")))
+
+
+app = create_app() if os.environ.get("MULTISERVER_CONFIG") else FastAPI(title="MultiServer API")

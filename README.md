@@ -4,7 +4,7 @@
 
 ## 部署
 
-控制端和参与传输的计算节点需要 Python 3.9+、OpenSSH 客户端和 rsync 3.x。存储端需要 Python 3.9+、SSH 服务和 rsync 3.x。SSH 别名配置在执行命令的机器上，需预先使用已有账号验证主机指纹和非交互登录。仅做远程盘点时，远端需要 Python 和系统的 `df`、`du`。
+控制端和参与传输的计算节点需要 Python 3.9+、OpenSSH 客户端和 rsync 3.x。密码登录还需安装 `sshpass`。存储端需要 Python 3.9+、SSH 服务和 rsync 3.x。SSH 别名配置在执行命令的机器上。首次连接先核对主机指纹。仅做远程盘点时，远端需要 Python 和系统的 `df`、`du`。
 
 ```bash
 git clone https://github.com/Soleilor/MultiServer.git
@@ -27,11 +27,75 @@ CFG="$HOME/.config/multiserver/cluster.json"
 "$MS" --config "$CFG" audit > inventory.json
 ```
 
+若节点使用密码认证，在子命令前添加 `--password-auth`。CLI 会在终端提示输入密码，并通过 `sshpass` 的环境传递方式调用 SSH 和 rsync，密码不写入配置文件或进程参数：
+
+```bash
+"$MS" --config "$CFG" --password-auth audit
+```
+
 `audit_paths` 返回容量、可用空间、可用 inode 和挂载信息。`usage_paths` 可选，逐个运行限定在同一文件系统内的 `du`，用于盘点归档、项目副本和缓存等已知目录。大目录扫描有额外 I/O 开销，建议按需配置。部分路径或节点失败时仍输出可读取结果，退出码为 1。
+
+读取实时集群遥测：
+
+```bash
+"$MS" --config "$CFG" cluster status
+```
+
+该命令报告在线状态、主机名、CPU 数量与负载、`/proc/meminfo` 内存数据、GPU 利用率与显存、GPU 计算进程和配置的磁盘容量。GPU 数据通过 `nvidia-smi` 读取。节点没有 NVIDIA GPU、未安装驱动或查询超时时，GPU 列表为空，其他遥测仍可返回。
+
+## 持久化任务队列
+
+任务以 SQLite 存储在控制端 `~/.local/share/multiserver/jobs.sqlite3`，也可在配置中指定 `task_database`。提交 YAML 文件，至少包含 `name`。可选字段包含 `command`、`project`、`git_revision`、`seed`、`inputs`、`outputs`、`depends_on` 和 `resources`。资源字段包括 `gpu_type`、`gpu_count`、`min_gpu_memory_mib`、`cpu_count`、`ram_mib`、`scratch_gib` 和 `node_restrictions`。
+
+```bash
+"$MS" --config "$CFG" jobs submit experiment.yaml
+"$MS" --config "$CFG" jobs list --state queued
+"$MS" --config "$CFG" jobs status JOB_ID
+"$MS" --config "$CFG" jobs cancel JOB_ID
+"$MS" --config "$CFG" jobs retry JOB_ID
+"$MS" --config "$CFG" jobs schedule
+```
+
+比较已保存的任务配置和归档指标：
+
+```bash
+"$MS" --config "$CFG" experiments compare EXPERIMENT_ID_A EXPERIMENT_ID_B
+```
+
+比较会读取注册表中的来源字段，并仅从文件名包含 `metrics`、`eval`、`score`、`summary` 或 `result` 的 JSON 资产提取有限大小的数值指标。找不到可读指标时会返回来源信息和读取错误，不会推断数值。
+
+`schedule` 读取实时集群状态，按 GPU 型号与数量、空闲显存、CPU、可用内存、临时盘和节点限制选择节点，并在 SQLite 事务中预留 GPU。已被外部 GPU 进程占用或已由队列预留的 GPU 不会重复分配。SSH 后端无法阻止未登记进程在预留后启动，因此共享集群的严格隔离仍需管理员配置 Slurm/cgroup。
+
+CPU、内存和 scratch 需求也会在同一 SQLite 原子事务中累计预留，任务结束或取消后释放。调度时 CPU 可用量按节点逻辑核心减去系统 1 分钟 load 和本平台预留量估算，内存和磁盘用实时 available 值扣除平台预留。SSH 后端无法为外部程序做强隔离。
+
+任务 YAML 的执行字段使用参数数组，避免 shell 字符串拼接：
+
+```yaml
+name: frb-evaluation
+working_directory: /home/liq/Code/FRB信号检测
+command: [python, evaluate.py, --config, config.yaml]
+env:
+  OMP_NUM_THREADS: "4"
+resources:
+  gpu_type: A100
+  gpu_count: 1
+  min_gpu_memory_mib: 16000
+  cpu_count: 4
+  ram_mib: 16000
+  scratch_gib: 20
+```
+
+通过 `jobs run-next` 为一个可行任务预留资源并启动远程 worker。Worker 在服务器用户态独立运行，日志和状态保存在节点的 `worker_state_dir`，默认位于 `~/.local/state/multiserver/jobs`。用 `jobs status` 轮询状态、`jobs logs` 读取日志、`jobs cancel` 显式发送终止信号。
+
+持续自动调度可在持有集群 SSH 凭据的控制主机运行 `multiserver --config "$CFG" scheduler run`。Linux 用户服务模板见 `deploy/multiserver-scheduler.service`。同一控制主机需能用批处理 SSH 登录配置的 Worker 和存储端，否则对应工作会记录失败并在下一轮重试可运行任务。
+
+若配置 `outputs`，任务成功后 `jobs status`、`jobs list`、API 或 MCP 查询会按该相对路径清单从 Worker 拉回文件，逐一核对大小和 SHA-256，再发布到配置的中心存储并登记来源。归档失败会保留 `artifact_archive_status=failed` 和错误信息，后续状态查询会重试。没有 `outputs` 的任务不会自动归档文件。
+
+共享集群上 SSH 资源预留无法阻止未登记进程在预留之后启动。worker 不会因心跳超时自动重复执行任务。任务启动信息丢失时需要先在节点核对状态文件与进程，再人工恢复或重试。
 
 ## 实验工作流
 
-在选定计算节点上安装本工具并使用同样的命令变量。按资源和任务状态选择节点，并在该节点用现有的方式启动实验。
+在选定计算节点上安装本工具并使用同样的命令变量。v0.1 由使用者按资源和任务状态选择节点，并在该节点用现有的方式启动实验。
 
 ```bash
 "$MS" --config "$CFG" fetch dataset-v1 --cache "$HOME/.cache/multiserver/assets"
@@ -46,4 +110,55 @@ CFG="$HOME/.config/multiserver/cluster.json"
 
 为每次实验使用全局唯一的 run ID。发布端按清单把文件写入存储端暂存目录，逐个核对 SHA-256 后原子发布到 `runs/<run-id>/`。同一计算节点上重新执行相同的发布命令即可复用暂存文件。已发布的相同清单可以重复验证，冲突清单会报错。如果进程被强制终止并留下本机锁目录，确认该 run 已无发布进程后可用 `rmdir` 移除空锁目录，再重试。归档成功后，可将权重路径及 `verify` 返回的校验值登记为资产，供以后按版本拉取。
 
-v0.1 由使用者手动选择节点并启动实验，清理与独立备份由使用者管理。首次迁移历史文件前，应盘点活跃任务依赖和唯一副本。
+历史数据清理与独立备份仍由使用者管理。首次迁移历史文件前，应盘点活跃任务依赖和唯一副本。
+
+## Managed cache cleanup
+
+清理器只遍历私有配置中明确列出的 `managed_cache_roots`。候选文件必须超过 `cleanup_retention_days`（默认 30 天），与已验证 canonical asset 校验值相同，且没有队列任务、运行任务或 pin 引用。清理计划包含精确路径、大小、inode、mtime 和 SHA-256，执行前会重新检查文件、资产副本及活跃引用，并用 `lsof` 或 `fuser` 确认文件没有打开句柄。
+
+```bash
+"$MS" --config "$CFG" storage cleanup --dry-run
+"$MS" --config "$CFG" storage cleanup --apply PLAN_ID
+```
+
+执行命令后，终端会要求输入精确的 `DELETE PLAN_ID` 确认。清理仅对配置的缓存目录生效，不会将历史项目目录当作缓存。每次删除前后都会将清单事件同步写入本地审计日志。API 与 MCP 也提供预览和带计划 ID 确认的执行接口。
+
+## REST API
+
+API 使用单独的只读和写入 Bearer Token。令牌从环境变量读取，不放在配置文件或仓库。默认只监听本机回环地址：
+
+```bash
+export MULTISERVER_CONFIG="$HOME/.config/multiserver/cluster.json"
+export MULTISERVER_READ_TOKEN="<read-token>"
+export MULTISERVER_WRITE_TOKEN="<write-token>"
+multiserver-api
+```
+
+提供 `/api/cluster`、`/api/jobs`、任务状态、提交、取消、重试、日志、资源预留和执行接口，以及 `/api/experiments/compare` 和 `/api/assets` 检索、登记、详情和 pin 接口。公开的 `/api/health` 只报告服务可用性。写入操作需要写令牌，查询操作需要读令牌。绑定外部接口前应由部署环境提供 TLS 和令牌保管。
+
+在浏览器打开 `http://127.0.0.1:8765/` 使用 Dashboard。总览、节点、任务和资产页面读取这些 API。写入令牌可留空以进行只读浏览。令牌只存于 `sessionStorage`，关闭当前浏览器会话后清除。
+
+## 资产注册
+
+成功发布实验产物后，CLI 会把清单中的文件写入本地 SQLite 资产目录，保存 SHA-256、大小、项目和实验来源、代码版本、依赖、保留级别及备份与校验状态。检查点扩展名会被分类为 checkpoint。手工登记本地文件时 CLI 会先计算校验值：
+
+```bash
+"$MS" --config "$CFG" assets register /path/to/best.pt --type checkpoint --project frb --experiment run-001 --git-revision FULL_COMMIT
+"$MS" --config "$CFG" assets search --project frb
+"$MS" --config "$CFG" assets pin ASSET_ID
+```
+
+REST API 的资产登记接受调用者提供的校验值，并将校验状态记为 `unverified`；需在资产实际存储位置完成校验后，才能作为已验证归档对待。公开 API 支持检索、详情和 pin 状态维护。
+
+## MCP Server
+
+`multiserver-mcp` exposes the same cluster, task, experiment, asset and archive operations over MCP stdio. Set `MULTISERVER_CONFIG` in the MCP host environment to the private cluster configuration. Read-only tools are annotated read-only. Task submission, execution, cancellation, archive publishing and exact-manifest cleanup are separate write tools. Cleanup previews the full manifest and requires an exact plan ID confirmation before removal.
+
+Example Codex MCP server entry:
+
+```toml
+[mcp_servers.multiserver]
+command = "multiserver-mcp"
+[mcp_servers.multiserver.env]
+MULTISERVER_CONFIG = "/path/to/private/cluster.json"
+```

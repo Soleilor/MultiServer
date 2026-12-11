@@ -1,6 +1,7 @@
 """Inventory servers, fetch versioned assets, and publish experiment results."""
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
@@ -13,8 +14,16 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
+
+import getpass
+import yaml
 
 from .endpoint import digest, dispatch, resolve_file
+from .assets import AssetRegistry
+from .jobs import JobQueue
+from .experiments import compare_experiments
+from .lifecycle import CleanupManager
 
 
 ENDPOINT_SOURCE = Path(__file__).with_name("endpoint.py")
@@ -35,51 +44,241 @@ def absolute_path(value):
     return path
 
 
-def call_endpoint(host, operation, **data):
+def run_ssh(host, remote_command, password=None, input_data=None):
+    alias = identifier(host)
+    if password is None:
+        command = [
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+            alias, remote_command,
+        ]
+        return subprocess.run(
+            command, check=True, text=True, capture_output=True, input=input_data,
+            timeout=25,
+        ).stdout
+    command = [
+        "ssh", "-o", "ConnectTimeout=8",
+        "-o", "PreferredAuthentications=password,keyboard-interactive",
+        "-o", "PubkeyAuthentication=no", alias, remote_command,
+    ]
+    environment = os.environ.copy()
+    environment["SSHPASS"] = password
+    process = subprocess.run(
+        ["sshpass", "-e", *command],
+        check=False, text=True, capture_output=True, env=environment, input=input_data,
+        timeout=25,
+    )
+    if process.returncode:
+        raise RuntimeError(
+            f"SSH failed for {alias} with exit status {process.returncode}: "
+            f"{process.stderr.strip()}"
+        )
+    return process.stdout
+
+
+def call_endpoint(host, operation, password=None, **data):
     if host is None:
         return dispatch(operation, data)
+    encoded_source = base64.b64encode(ENDPOINT_SOURCE.read_bytes()).decode("ascii")
     command = shlex.join([
-        "python3", "-c", ENDPOINT_SOURCE.read_text(), operation,
+        "python3", "-c",
+        f'import base64;exec(base64.b64decode("{encoded_source}"))',
+        operation,
     ])
-    output = subprocess.check_output(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", identifier(host), command],
-        input=json.dumps(data), text=True,
-    )
+    output = run_ssh(host, command, password=password, input_data=json.dumps(data))
     return json.loads(output)
 
 
-def transfer(source, target, *, host=None, upload=False, resume=False):
+def transfer(source, target, *, host=None, upload=False, resume=False, password=None):
     command = ["rsync"]
     if resume:
         command += ["--partial", "--checksum"]
     if host is not None:
-        command += ["--protect-args", "-e", "ssh -o BatchMode=yes -o ConnectTimeout=8"]
+        command += ["-e", "ssh -o ConnectTimeout=8"]
         alias = identifier(host)
         if upload:
-            target = f"{alias}:{target}"
+            target = f"{alias}:{shlex.quote(str(target))}"
         else:
-            source = f"{alias}:{source}"
+            source = f"{alias}:{shlex.quote(str(source))}"
     # Keep stdout available for the CLI's JSON result.
-    subprocess.run([*command, "--", str(source), str(target)], check=True, stdout=sys.stderr)
+    args = [*command, "--", str(source), str(target)]
+    if password is None:
+        subprocess.run(args, check=True, stdout=sys.stderr)
+    else:
+        # rsync invokes SSH itself, so pass the password only through sshpass's
+        # inherited environment rather than putting it in argv or a config file.
+        environment = os.environ.copy()
+        environment["SSHPASS"] = password
+        environment["RSYNC_RSH"] = "sshpass -e ssh -o ConnectTimeout=8"
+        subprocess.run(args, check=True, stdout=sys.stderr, env=environment)
 
 
-def audit(config):
+def audit(config, password=None):
     def inspect(item):
         node_id, node = item
         try:
             roots = [str(absolute_path(path)) for path in node["audit_paths"]]
             usage = [str(absolute_path(path)) for path in node.get("usage_paths", [])]
             return node_id, call_endpoint(
-                node.get("ssh_host"), "inventory", roots=roots, usage_paths=usage
+                node.get("ssh_host"), "inventory", password=password, roots=roots, usage_paths=usage
             )
-        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             return node_id, {"error": str(exc)}
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         return dict(pool.map(inspect, config["nodes"].items()))
 
 
-def fetch(config, asset_id, cache):
+def cluster_status(config, password=None):
+    def inspect(item):
+        node_id, node = item
+        try:
+            roots = [str(absolute_path(path)) for path in node["audit_paths"]]
+            result = call_endpoint(
+                node.get("ssh_host"), "telemetry", password=password, roots=roots
+            )
+            result["node_id"] = node_id
+            result["status"] = "online"
+            return node_id, result
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            return node_id, {"node_id": node_id, "status": "offline", "error": str(exc)}
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(pool.map(inspect, config["nodes"].items()))
+
+
+def node_for_job(config, job):
+    node = config["nodes"].get(job["assigned_node"])
+    if node is None or not node.get("ssh_host"):
+        raise ValueError(f"No SSH host configured for assigned node {job['assigned_node']}")
+    return node
+
+
+def run_next_job(config, queue, password=None):
+    job = queue.reserve_next(cluster_status(config, password=password))
+    if job is None:
+        return {"status": "no_feasible_job"}
+    spec = job["spec"]
+    node = config["nodes"][job["assigned_node"]]
+    state_dir = node.get("worker_state_dir", "~/.local/state/multiserver/jobs")
+    remote = None
+    try:
+        remote = call_endpoint(
+            node["ssh_host"], "launch_job", password=password,
+            job_id=job["job_id"], command=spec.get("command"),
+            working_directory=spec.get("working_directory"), env=spec.get("env", {}),
+            state_dir=state_dir, gpu_indices=job.get("reserved_gpu_indices", []),
+        )
+        return queue.start(
+            job["job_id"], job["assigned_node"], remote["worker_pid"],
+            remote["state_path"], remote["log_path"],
+        )
+    except Exception as exc:
+        if remote is not None and remote.get("worker_pid"):
+            try:
+                call_endpoint(
+                    node["ssh_host"], "cancel_job", password=password,
+                    state_path=remote["state_path"],
+                )
+            except Exception:
+                pass
+        queue.fail_launch(job["job_id"], str(exc))
+        raise
+
+
+def scheduler_loop(config, database, interval=20, password=None, stop_when_idle=False):
+    if interval < 1:
+        raise ValueError("scheduler interval must be at least one second")
+    queue = JobQueue(database)
+    while True:
+        for job in queue.list(limit=100):
+            if job["state"] == "running" or job["state"] == "succeeded":
+                refresh_job(config, queue, job, password=password)
+        try:
+            started = run_next_job(config, queue, password=password)
+            if started.get("state") == "running":
+                print(json.dumps({"event": "job_started", "job_id": started["job_id"], "node": started["assigned_node"]}), flush=True)
+                continue
+            if stop_when_idle:
+                return started
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(json.dumps({"event": "scheduler_error", "error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+        time.sleep(interval)
+
+
+def refresh_job(config, queue, job, password=None):
+    if job["state"] == "running":
+        node = node_for_job(config, job)
+        remote = call_endpoint(
+            node["ssh_host"], "job_status", password=password,
+            state_path=job["remote_state_path"],
+        )
+        if remote.get("status") in ("succeeded", "failed", "cancelled"):
+            job = queue.finish(job["job_id"], remote["status"])
+        elif remote.get("status") == "stale":
+            return queue.finish(
+                job["job_id"], "failed",
+                error="Worker disappeared before recording a terminal state",
+            )
+        else:
+            job["remote"] = remote
+            return job
+    if job["state"] == "succeeded" and job["spec"].get("outputs"):
+        if job.get("artifact_archive_status") != "uploaded":
+            try:
+                job = archive_job_outputs(config, queue, job, password=password)
+            except Exception as exc:
+                job = queue.set_artifact_archive(
+                    job["job_id"], "failed", error=str(exc)
+                )
+    return job
+
+
+def archive_job_outputs(config, queue, job, password=None):
+    spec = job["spec"]
+    outputs = spec.get("outputs", [])
+    if not outputs:
+        return queue.set_artifact_archive(job["job_id"], "not_requested")
+    node = node_for_job(config, job)
+    working_directory = spec.get("working_directory")
+    if not working_directory or not Path(working_directory).is_absolute():
+        raise ValueError("Artifact upload requires an absolute working_directory")
+    run_id = "job-" + job["job_id"]
+    queue.set_artifact_archive(job["job_id"], "uploading", run_id=run_id)
+    with tempfile.TemporaryDirectory(prefix="multiserver-job-archive-") as directory:
+        local_root = Path(directory)
+        for relative in outputs:
+            remote_info = call_endpoint(
+                node["ssh_host"], "inspect_job_output", password=password,
+                working_directory=working_directory, relative_path=relative,
+            )
+            destination = local_root / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            transfer(
+                Path(remote_info["path"]), destination, host=node["ssh_host"],
+                password=password,
+            )
+            if destination.stat().st_size != remote_info["size_bytes"]:
+                raise ValueError("Output size changed during transfer: " + relative)
+            if digest(destination) != remote_info["sha256"]:
+                raise ValueError("Output checksum mismatch after transfer: " + relative)
+        metadata = {
+            "project_id": spec.get("project"),
+            "git_revision": spec.get("git_revision"),
+            "seed": spec.get("seed"),
+            "input_assets": spec.get("inputs", []),
+            "dataset_version": spec.get("dataset_version"),
+            "job_id": job["job_id"],
+        }
+        lock_dir = Path.home() / ".cache" / "multiserver" / "locks"
+        publish(
+            config, run_id, local_root,
+            {"metadata": metadata, "outputs": outputs},
+            lock_dir, password=password,
+        )
+    return queue.set_artifact_archive(job["job_id"], "uploaded", run_id=run_id)
+
+
+def fetch(config, asset_id, cache, password=None):
     asset = config["assets"][identifier(asset_id)]
     checksum = asset["sha256"]
     if not SHA256.fullmatch(checksum):
@@ -94,7 +293,7 @@ def fetch(config, asset_id, cache):
     os.close(fd)
     temporary = Path(filename)
     try:
-        transfer(remote_path, temporary, host=config["storage"].get("ssh_host"))
+        transfer(remote_path, temporary, host=config["storage"].get("ssh_host"), password=password)
         if digest(temporary) != checksum:
             raise ValueError(f"Downloaded asset checksum does not match: {asset_id}")
         temporary.replace(target)
@@ -136,7 +335,7 @@ def run_lock(cache, run_id):
         lock.rmdir()
 
 
-def publish(config, run_id, source, spec, lock_dir):
+def publish(config, run_id, source, spec, lock_dir, password=None):
     run_id = identifier(run_id)
     source = source.resolve(strict=True)
     archive = config["storage"]
@@ -147,20 +346,98 @@ def publish(config, run_id, source, spec, lock_dir):
     stage_key = hashlib.sha256(worker_source.encode()).hexdigest()
     params = {"root": root, "run_id": run_id, "manifest": manifest, "stage_key": stage_key}
     with run_lock(lock_dir, run_id):
-        if call_endpoint(host, "status", **params):
+        if call_endpoint(host, "status", password=password, **params):
             return {"run_id": run_id, "path": str(Path(root) / "runs" / run_id), "existing": True}
-        stage = Path(call_endpoint(host, "prepare", **params))
+        stage = Path(call_endpoint(host, "prepare", password=password, **params))
         for entry in manifest["files"]:
             relative = entry["path"]
-            transfer(source / relative, stage / relative, host=host, upload=True, resume=True)
-        destination = call_endpoint(host, "commit", **params)
-    return {"run_id": run_id, "path": destination, "existing": False}
+            transfer(source / relative, stage / relative, host=host, upload=True, resume=True, password=password)
+        destination = call_endpoint(host, "commit", password=password, **params)
+    database = config.get("task_database", str(Path.home() / ".local" / "share" / "multiserver" / "jobs.sqlite3"))
+    registry = AssetRegistry(database)
+    metadata = spec.get("metadata", {})
+    registered = []
+    for entry in manifest["files"]:
+        suffix = Path(entry["path"]).suffix.lower()
+        asset_type = "checkpoint" if suffix in (".pt", ".pth", ".ckpt", ".safetensors") else "artifact"
+        registered.append(registry.register({
+            "asset_type": asset_type,
+            "project_id": metadata.get("project_id"),
+            "experiment_id": run_id,
+            "git_revision": metadata.get("git_revision"),
+            "dataset_version": metadata.get("dataset_version"),
+            "sha256": entry["sha256"],
+            "size_bytes": entry["bytes"],
+            "original_path": str(source / entry["path"]),
+            "canonical_path": str(Path(root) / "runs" / run_id / entry["path"]),
+            "dependencies": metadata.get("input_assets", []),
+            "retention_class": metadata.get("retention_class", "standard"),
+            "backup_status": metadata.get("backup_status", "unknown"),
+            "verification_status": "verified",
+        }))
+    return {"run_id": run_id, "path": destination, "existing": False, "assets": registered}
 
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--config", type=Path, required=True)
+    cli.add_argument("--password-auth", action="store_true", help="prompt locally for an SSH password")
     commands = cli.add_subparsers(dest="command", required=True)
+    cluster = commands.add_parser("cluster", help="inspect registered compute nodes")
+    cluster_commands = cluster.add_subparsers(dest="cluster_command", required=True)
+    cluster_commands.add_parser("status", help="read live CPU, memory, GPU and disk status")
+    jobs = commands.add_parser("jobs", help="submit and inspect persistent experiment jobs")
+    job_commands = jobs.add_subparsers(dest="jobs_command", required=True)
+    submit = job_commands.add_parser("submit", help="submit a YAML experiment specification")
+    submit.add_argument("spec", type=Path)
+    listing = job_commands.add_parser("list", help="list persisted jobs")
+    listing.add_argument("--state", choices=("queued", "running", "succeeded", "failed", "cancelled"))
+    listing.add_argument("--limit", type=int, default=100)
+    status = job_commands.add_parser("status", help="show one job")
+    status.add_argument("job_id")
+    cancel = job_commands.add_parser("cancel", help="cancel a queued job")
+    cancel.add_argument("job_id")
+    retry = job_commands.add_parser("retry", help="create a new queued attempt from a failed job")
+    retry.add_argument("job_id")
+    job_commands.add_parser("schedule", help="reserve resources for the oldest feasible queued job")
+    job_commands.add_parser("run-next", help="reserve resources and launch one experiment remotely")
+    logs = job_commands.add_parser("logs", help="read the latest remote job log output")
+    logs.add_argument("job_id")
+    assets = commands.add_parser("assets", help="register, search and pin research assets")
+    asset_commands = assets.add_subparsers(dest="assets_command", required=True)
+    register = asset_commands.add_parser("register", help="register and hash a local asset")
+    register.add_argument("path", type=Path)
+    register.add_argument("--type", required=True)
+    register.add_argument("--canonical-path")
+    register.add_argument("--project")
+    register.add_argument("--experiment")
+    register.add_argument("--git-revision")
+    register.add_argument("--dataset-version")
+    register.add_argument("--retention-class", default="standard")
+    search = asset_commands.add_parser("search", help="search the asset registry")
+    search.add_argument("query", nargs="?")
+    search.add_argument("--type")
+    search.add_argument("--project")
+    search.add_argument("--pinned", action="store_true", default=None)
+    search.add_argument("--limit", type=int, default=100)
+    pin = asset_commands.add_parser("pin", help="protect an asset from retention cleanup")
+    pin.add_argument("asset_id")
+    pin.add_argument("--unpin", action="store_true")
+    experiments = commands.add_parser("experiments", help="compare recorded experiments")
+    experiment_commands = experiments.add_subparsers(dest="experiments_command", required=True)
+    compare = experiment_commands.add_parser("compare", help="compare configs and registered metrics")
+    compare.add_argument("experiment_ids", nargs="+", metavar="EXPERIMENT_ID")
+    scheduler = commands.add_parser("scheduler", help="run the persistent job scheduler")
+    scheduler_commands = scheduler.add_subparsers(dest="scheduler_command", required=True)
+    scheduler_run = scheduler_commands.add_parser("run", help="continuously schedule feasible jobs")
+    scheduler_run.add_argument("--interval", type=int, default=20)
+    scheduler_run.add_argument("--once", action="store_true", help="run one scheduling pass and exit")
+    storage = commands.add_parser("storage", help="audit and manage configured local caches")
+    storage_commands = storage.add_subparsers(dest="storage_command", required=True)
+    cleanup = storage_commands.add_parser("cleanup", help="preview or apply an exact cache cleanup manifest")
+    cleanup_mode = cleanup.add_mutually_exclusive_group(required=True)
+    cleanup_mode.add_argument("--dry-run", action="store_true")
+    cleanup_mode.add_argument("--apply", metavar="PLAN_ID")
     commands.add_parser("audit", help="list disk and inode capacity at configured paths")
     asset = commands.add_parser("fetch", help="download and verify a registered asset")
     asset.add_argument("asset_id")
@@ -178,27 +455,115 @@ def main():
     args = parser().parse_args()
     try:
         config = json.loads(args.config.read_text())
-        if args.command == "audit":
-            result = audit(config)
+        password = getpass.getpass("SSH password (used in memory only): ") if args.password_auth else None
+        database = config.get("task_database", str(Path.home() / ".local" / "share" / "multiserver" / "jobs.sqlite3"))
+        queue = JobQueue(database)
+        registry = AssetRegistry(database)
+        if args.command == "storage":
+            if not config.get("managed_cache_roots"):
+                raise ValueError("Configure managed_cache_roots before running cleanup")
+            cleaner = CleanupManager(
+                database, config["managed_cache_roots"],
+                config.get("cleanup_retention_days", 30), config.get("cleanup_plan_dir"),
+            )
+            if args.dry_run:
+                result = cleaner.preview()
+            else:
+                confirmation = input("Type DELETE {} to apply this exact manifest: ".format(args.apply))
+                result = cleaner.apply(args.apply, confirmation)
+        elif args.command == "experiments":
+            result = compare_experiments(args.experiment_ids, config, queue, registry)
+        elif args.command == "scheduler":
+            result = scheduler_loop(
+                config, database, interval=args.interval, password=password,
+                stop_when_idle=args.once,
+            )
+        elif args.command == "assets":
+            if args.assets_command == "register":
+                if args.path.is_symlink():
+                    raise ValueError("Asset path must be a regular non-symlink file")
+                path = args.path.resolve(strict=True)
+                if not path.is_file():
+                    raise ValueError("Asset path must be a regular non-symlink file")
+                result = registry.register({
+                    "asset_type": args.type, "project_id": args.project,
+                    "experiment_id": args.experiment, "git_revision": args.git_revision,
+                    "dataset_version": args.dataset_version,
+                    "sha256": AssetRegistry.checksum(path), "size_bytes": path.stat().st_size,
+                    "original_path": str(path),
+                    "canonical_path": args.canonical_path or str(path),
+                    "retention_class": args.retention_class,
+                    "verification_status": "verified",
+                })
+            elif args.assets_command == "search":
+                result = registry.search(
+                    query=args.query, asset_type=args.type, project_id=args.project,
+                    pinned=args.pinned, limit=args.limit,
+                )
+            else:
+                result = registry.pin(args.asset_id, pinned=not args.unpin)
+        elif args.command == "jobs":
+            if args.jobs_command == "submit":
+                spec = yaml.safe_load(args.spec.read_text())
+                result = queue.submit(spec)
+            elif args.jobs_command == "list":
+                result = [
+                    refresh_job(config, queue, job, password=password)
+                    for job in queue.list(state=args.state, limit=args.limit)
+                ]
+            elif args.jobs_command == "status":
+                result = refresh_job(config, queue, queue.get(args.job_id), password=password)
+            elif args.jobs_command == "cancel":
+                existing = queue.get(args.job_id)
+                if existing["state"] == "running":
+                    node = node_for_job(config, existing)
+                    result = call_endpoint(
+                        node["ssh_host"], "cancel_job", password=password,
+                        state_path=existing["remote_state_path"],
+                    )
+                else:
+                    result = queue.cancel(args.job_id)
+            elif args.jobs_command == "retry":
+                result = queue.retry(args.job_id)
+            elif args.jobs_command == "logs":
+                existing = queue.get(args.job_id)
+                node = node_for_job(config, existing)
+                result = call_endpoint(
+                    node["ssh_host"], "job_logs", password=password,
+                    log_path=existing["log_path"],
+                )
+            elif args.jobs_command == "run-next":
+                result = run_next_job(config, queue, password=password)
+            else:
+                cluster = cluster_status(config, password=password)
+                result = queue.reserve_next(cluster)
+        elif args.command == "cluster":
+            result = cluster_status(config, password=password)
+        elif args.command == "audit":
+            result = audit(config, password=password)
         elif args.command == "fetch":
-            result = fetch(config, args.asset_id, args.cache)
+            result = fetch(config, args.asset_id, args.cache, password=password)
         elif args.command == "publish":
             lock_dir = Path.home() / ".cache" / "multiserver" / "locks"
-            result = publish(config, args.run_id, args.source, json.loads(args.spec.read_text()), lock_dir)
+            result = publish(config, args.run_id, args.source, json.loads(args.spec.read_text()), lock_dir, password=password)
         else:
             archive = config["storage"]
             result = call_endpoint(
-                archive.get("ssh_host"), "verify",
+                archive.get("ssh_host"), "verify", password=password,
                 root=str(absolute_path(archive["root"])), run_id=identifier(args.run_id),
             )
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.command == "cluster" and any(
+            node.get("status") != "online" for node in result.values()
+        ):
+            return 1
         if args.command == "audit" and any(
             isinstance(node, dict) or any("error" in path for path in node)
             for node in result.values()
         ):
             return 1
         return 0
-    except (OSError, TypeError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+    except (OSError, TypeError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"multiserver: {exc}", file=sys.stderr)
         return 1
 

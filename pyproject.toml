@@ -7,9 +7,18 @@ name = "multiserver"
 version = "0.1.0"
 description = "SSH-based inventory and artifact transfer for research servers"
 requires-python = ">=3.9"
+dependencies = ["PyYAML>=6.0", "fastapi>=0.110", "uvicorn>=0.27"]
 
 [project.scripts]
 multiserver = "multiserver.cli:main"
+multiserver-api = "multiserver.api:main"
+multiserver-mcp = "multiserver.mcp_server:main"
 
 [tool.setuptools]
-packages = ["multiserver"]
+packages = ["multiserver", "multiserver.dashboard"]
+
+[tool.setuptools.package-data]
+multiserver = ["dashboard/*.html", "dashboard/*.css", "dashboard/*.js"]
+
+[project.optional-dependencies]
+test = ["httpx>=0.27"]
