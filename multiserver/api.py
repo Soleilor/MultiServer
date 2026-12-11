@@ -15,6 +15,7 @@ from .assets import AssetRegistry
 from .jobs import JobQueue
 from .experiments import compare_experiments
 from .lifecycle import CleanupManager
+from .sweeps import expand_parameter_sweep
 
 
 class JobSubmission(BaseModel):
@@ -29,6 +30,10 @@ class JobSubmission(BaseModel):
     inputs: list[str] = Field(default_factory=list)
     outputs: list[str] = Field(default_factory=list)
     depends_on: list[str] = Field(default_factory=list)
+
+
+class ParameterSweepSubmission(JobSubmission):
+    parameters: dict[str, list]
 
 
 class AssetRegistration(BaseModel):
@@ -170,6 +175,16 @@ def create_app(config_path=None, queue=None):
         values = submission.model_dump() if hasattr(submission, "model_dump") else submission.dict()
         try:
             return job_queue.submit(values)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.post("/api/jobs/sweep", status_code=201)
+    def submit_parameter_sweep(submission: ParameterSweepSubmission):
+        values = submission.model_dump() if hasattr(submission, "model_dump") else submission.dict()
+        try:
+            sweep_id, specifications = expand_parameter_sweep(values)
+            jobs = job_queue.submit_many(specifications)
+            return {"sweep_id": sweep_id, "job_count": len(jobs), "jobs": jobs}
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 

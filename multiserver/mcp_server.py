@@ -10,6 +10,7 @@ from .cli import cluster_status, publish, refresh_job, run_next_job
 from .jobs import JobQueue
 from .experiments import compare_experiments
 from .lifecycle import CleanupManager
+from .sweeps import expand_parameter_sweep
 
 
 TOOLS = [
@@ -18,6 +19,7 @@ TOOLS = [
     {"name":"list_projects","description":"List project IDs represented in experiment and asset records.","inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"search_experiments","description":"Search persisted experiments by name, project or status.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"project_id":{"type":"string"},"state":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":1000}},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"submit_experiment","description":"Submit an experiment specification to the persistent queue.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"array","items":{"type":"string"}},"working_directory":{"type":"string"},"env":{"type":"object","additionalProperties":{"type":"string"}},"resources":{"type":"object"},"project":{"type":"string"},"git_revision":{"type":"string"},"seed":{"type":"integer"},"inputs":{"type":"array","items":{"type":"string"}},"outputs":{"type":"array","items":{"type":"string"}},"depends_on":{"type":"array","items":{"type":"string"}}},"required":["name","command","working_directory"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False}},
+    {"name":"submit_parameter_sweep","description":"Expand a bounded Cartesian parameter grid and atomically submit every experiment job.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"array","items":{"type":"string"}},"working_directory":{"type":"string"},"env":{"type":"object","additionalProperties":{"type":"string"}},"resources":{"type":"object"},"project":{"type":"string"},"git_revision":{"type":"string"},"seed":{"type":"integer"},"inputs":{"type":"array","items":{"type":"string"}},"outputs":{"type":"array","items":{"type":"string"}},"depends_on":{"type":"array","items":{"type":"string"}},"parameters":{"type":"object","additionalProperties":{"type":"array"}}},"required":["name","command","working_directory","parameters"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False}},
     {"name":"get_experiment_status","description":"Read one experiment status and reconcile it with the worker process.","inputSchema":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"get_experiment_logs","description":"Read the most recent output from a remote experiment log.","inputSchema":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"compare_experiments","description":"Compare recorded configurations and registered outputs for experiment IDs.","inputSchema":{"type":"object","properties":{"experiment_ids":{"type":"array","items":{"type":"string"},"minItems":2}},"required":["experiment_ids"],"additionalProperties":False},"annotations":{"readOnlyHint":True}},
@@ -73,6 +75,10 @@ class Gateway:
                     and (not project or job["spec"].get("project") == project)]
         if name == "submit_experiment":
             return self.jobs.submit(arguments)
+        if name == "submit_parameter_sweep":
+            sweep_id, specifications = expand_parameter_sweep(arguments)
+            jobs = self.jobs.submit_many(specifications)
+            return {"sweep_id": sweep_id, "job_count": len(jobs), "jobs": jobs}
         if name == "get_experiment_status":
             return refresh_job(self.config, self.jobs, self.jobs.get(arguments["job_id"]))
         if name == "get_experiment_logs":

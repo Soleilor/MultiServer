@@ -65,55 +65,37 @@ class JobQueue:
         return record
 
     def submit(self, spec, parent_job_id=None):
-        if not isinstance(spec, dict):
-            raise ValueError("Experiment specification must be an object")
-        name = spec.get("name")
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError("Experiment specification requires a non-empty name")
-        resources = spec.get("resources", {})
-        if not isinstance(resources, dict):
-            raise ValueError("resources must be an object")
-        for field in ("gpu_count", "min_gpu_memory_mib", "cpu_count", "ram_mib", "scratch_gib"):
-            if field in resources and (not isinstance(resources[field], int) or resources[field] < 0):
-                raise ValueError(f"resources.{field} must be a non-negative integer")
-        outputs = spec.get("outputs", [])
-        if not isinstance(outputs, list) or any(not isinstance(path, str) for path in outputs):
-            raise ValueError("outputs must be a list of relative file paths")
-        for output in outputs:
-            path = Path(output)
-            if path.is_absolute() or ".." in path.parts or not path.parts:
-                raise ValueError(f"output must be a safe relative path: {output}")
-        dependencies = spec.get("depends_on", [])
-        if not isinstance(dependencies, list) or any(
-            not isinstance(job_id, str) or not job_id.strip() for job_id in dependencies
-        ):
-            raise ValueError("depends_on must be a list of existing job IDs")
-        if len(dependencies) != len(set(dependencies)):
-            raise ValueError("depends_on must not contain duplicate job IDs")
-        job_id = str(uuid.uuid4())
+        parents = [parent_job_id]
+        return self.submit_many([spec], parent_job_ids=parents)[0]
+
+    def submit_many(self, specs, parent_job_ids=None):
+        if not isinstance(specs, list) or not specs or len(specs) > 1000:
+            raise ValueError("Submit between one and 1000 jobs at a time")
+        validated_specs = [_validate_spec(spec) for spec in specs]
+        if parent_job_ids is None:
+            parent_job_ids = [None] * len(validated_specs)
+        if len(parent_job_ids) != len(validated_specs):
+            raise ValueError("parent_job_ids must match the submitted jobs")
+        job_ids = [str(uuid.uuid4()) for _ in validated_specs]
         now = time.time()
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            if dependencies:
-                placeholders = ",".join("?" for _ in dependencies)
-                found = {
-                    row["job_id"]
-                    for row in connection.execute(
-                        f"SELECT job_id FROM jobs WHERE job_id IN ({placeholders})", dependencies
-                    )
-                }
-                missing = [dependency for dependency in dependencies if dependency not in found]
+            existing_ids = {
+                row["job_id"] for row in connection.execute("SELECT job_id FROM jobs")
+            }
+            for spec, parent_job_id in zip(validated_specs, parent_job_ids):
+                missing = [dependency for dependency in spec.get("depends_on", [])
+                           if dependency not in existing_ids]
                 if missing:
                     raise ValueError("Unknown dependency job ID(s): " + ", ".join(missing))
-            if parent_job_id is not None and connection.execute(
-                "SELECT 1 FROM jobs WHERE job_id=?", (parent_job_id,)
-            ).fetchone() is None:
-                raise ValueError("Unknown parent job ID: " + str(parent_job_id))
-            connection.execute(
-                "INSERT INTO jobs(job_id,parent_job_id,name,spec_json,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
-                (job_id, parent_job_id, name.strip(), json.dumps(spec, sort_keys=True), "queued", now, now),
-            )
-        return self.get(job_id)
+                if parent_job_id is not None and parent_job_id not in existing_ids:
+                    raise ValueError("Unknown parent job ID: " + str(parent_job_id))
+            for job_id, spec, parent_job_id in zip(job_ids, validated_specs, parent_job_ids):
+                connection.execute(
+                    "INSERT INTO jobs(job_id,parent_job_id,name,spec_json,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                    (job_id, parent_job_id, spec["name"].strip(), json.dumps(spec, sort_keys=True), "queued", now, now),
+                )
+        return [self.get(job_id) for job_id in job_ids]
 
     def list(self, state=None, limit=100):
         if state is not None and state not in STATES:
@@ -374,6 +356,35 @@ class JobQueue:
             connection.commit()
         return None
 
+
+
+def _validate_spec(spec):
+    if not isinstance(spec, dict):
+        raise ValueError("Experiment specification must be an object")
+    name = spec.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Experiment specification requires a non-empty name")
+    resources = spec.get("resources", {})
+    if not isinstance(resources, dict):
+        raise ValueError("resources must be an object")
+    for field in ("gpu_count", "min_gpu_memory_mib", "cpu_count", "ram_mib", "scratch_gib"):
+        if field in resources and (not isinstance(resources[field], int) or resources[field] < 0):
+            raise ValueError(f"resources.{field} must be a non-negative integer")
+    outputs = spec.get("outputs", [])
+    if not isinstance(outputs, list) or any(not isinstance(path, str) for path in outputs):
+        raise ValueError("outputs must be a list of relative file paths")
+    for output in outputs:
+        path = Path(output)
+        if path.is_absolute() or ".." in path.parts or not path.parts:
+            raise ValueError(f"output must be a safe relative path: {output}")
+    dependencies = spec.get("depends_on", [])
+    if not isinstance(dependencies, list) or any(
+        not isinstance(job_id, str) or not job_id.strip() for job_id in dependencies
+    ):
+        raise ValueError("depends_on must be a list of existing job IDs")
+    if len(dependencies) != len(set(dependencies)):
+        raise ValueError("depends_on must not contain duplicate job IDs")
+    return spec
 
 def _select_node(spec, cluster, occupied=None):
     occupied = occupied or {}

@@ -25,6 +25,7 @@ from .assets import AssetRegistry
 from .jobs import JobQueue
 from .experiments import compare_experiments
 from .lifecycle import CleanupManager
+from .sweeps import expand_parameter_sweep
 
 
 ENDPOINT_SOURCE = Path(__file__).with_name("endpoint.py")
@@ -490,6 +491,8 @@ def parser():
     job_commands = jobs.add_subparsers(dest="jobs_command", required=True)
     submit = job_commands.add_parser("submit", help="submit a YAML experiment specification")
     submit.add_argument("spec", type=Path)
+    sweep = job_commands.add_parser("sweep", help="expand a parameter grid into experiment jobs")
+    sweep.add_argument("spec", type=Path)
     listing = job_commands.add_parser("list", help="list persisted jobs")
     listing.add_argument("--state", choices=("queued", "running", "succeeded", "failed", "cancelled"))
     listing.add_argument("--limit", type=int, default=100)
@@ -608,6 +611,11 @@ def main():
             if args.jobs_command == "submit":
                 spec = yaml.safe_load(args.spec.read_text())
                 result = queue.submit(spec)
+            elif args.jobs_command == "sweep":
+                spec = yaml.safe_load(args.spec.read_text())
+                sweep_id, specifications = expand_parameter_sweep(spec)
+                jobs = queue.submit_many(specifications)
+                result = {"sweep_id": sweep_id, "job_count": len(jobs), "jobs": jobs}
             elif args.jobs_command == "list":
                 result = [
                     refresh_job(config, queue, job, password=password)

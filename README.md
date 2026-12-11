@@ -86,6 +86,13 @@ resources:
 ```
 
 通过 `jobs run-next` 为一个可行任务预留资源并启动远程 worker。Worker 在服务器用户态独立运行，日志和状态保存在节点的 `worker_state_dir`，默认位于 `~/.local/state/multiserver/jobs`。用 `jobs status` 轮询状态、`jobs logs` 读取日志、`jobs cancel` 显式发送终止信号。
+参数扫描使用独立 YAML 文件和 `parameters` 网格。命令参数及环境变量中以 `${parameter_name}` 引用扫描值。扫描最多展开 1000 个组合，并在一个 SQLite 事务中全部提交或全部回滚。每个任务保留共同的 `sweep_id`、组合序号和参数值，可从 API、MCP 或队列记录追踪。
+
+```bash
+"$MS" --config "$CFG" jobs sweep examples/sweep.example.yaml
+```
+
+API 使用 `POST /api/jobs/sweep` 提交相同结构。MCP 提供 `submit_parameter_sweep` 工具。命令数组会直接作为进程参数执行，模板值不会经 shell 求值。
 
 持续自动调度可在持有集群 SSH 凭据的控制主机运行 `multiserver --config "$CFG" scheduler run`。若主机管理员已启用 systemd user lingering，可安装 `deploy/multiserver-api.service` 与 `deploy/multiserver-scheduler.service`。没有 lingering 或 root 权限时，可用 `deploy/multiserver-start-tmux.sh`、`multiserver-run-api.sh` 和 `multiserver-run-scheduler.sh`，并在该用户的 `crontab` 添加 `@reboot $HOME/.local/share/multiserver/source/deploy/multiserver-start-tmux.sh`。脚本从 mode 0600 的 `~/.config/multiserver/credentials.env` 读取凭据，不将密码放进命令行。部署后确认控制主机能通过 SSH 登录 Worker 和存储端，否则相应任务无法调度或归档。
 

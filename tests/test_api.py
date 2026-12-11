@@ -55,6 +55,19 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 422)
         self.assertIn("Unknown dependency", response.json()["detail"])
 
+    def test_parameter_sweep_endpoint_submits_all_combinations(self):
+        response = self.client.post("/api/jobs/sweep", json={
+            "name": "api-sweep",
+            "command": ["python", "run.py", "--seed", "${seed}"],
+            "working_directory": "/tmp",
+            "parameters": {"seed": [1, 2]},
+        })
+        self.assertEqual(response.status_code, 201)
+        result = response.json()
+        self.assertEqual(result["job_count"], 2)
+        self.assertEqual(len({job["spec"]["sweep_id"] for job in result["jobs"]}), 1)
+        self.assertEqual(result["jobs"][1]["spec"]["command"][-1], "2")
+
     def test_asset_registration_search_and_pin_need_no_login(self):
         payload = {
             "asset_type": "checkpoint",
