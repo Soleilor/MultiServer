@@ -8,6 +8,7 @@ import sys
 from .assets import AssetRegistry
 from .cli import cluster_status, publish, refresh_job, run_next_job
 from .jobs import JobQueue
+from .experiments import compare_experiments
 
 
 TOOLS = [
@@ -71,17 +72,7 @@ class Gateway:
             from .cli import call_endpoint
             return call_endpoint(node["ssh_host"], "job_logs", log_path=job["log_path"])
         if name == "compare_experiments":
-            experiments = []
-            for job_id in arguments["experiment_ids"]:
-                job = self.jobs.get(job_id)
-                experiments.append({
-                    "job_id": job_id,
-                    "name": job["name"],
-                    "state": job["state"],
-                    "spec": job["spec"],
-                    "assets": self.assets.search(query=job_id, limit=100),
-                })
-            return {"experiments": experiments, "comparison": "Recorded configurations and artifacts are listed. Numeric metric comparison requires metric assets to be registered."}
+            return compare_experiments(arguments["experiment_ids"], self.config, self.jobs, self.assets)
         if name == "archive_experiment":
             return publish(
                 self.config, arguments["run_id"], Path(arguments["source"]),

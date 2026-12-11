@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 from .cli import cluster_status, refresh_job, run_next_job
 from .assets import AssetRegistry
 from .jobs import JobQueue
+from .experiments import compare_experiments
 
 
 class JobSubmission(BaseModel):
@@ -94,6 +95,13 @@ def create_app(config_path=None, queue=None):
         try:
             jobs = job_queue.list(state=state, limit=limit)
             return [refresh_job(config, job_queue, job) for job in jobs]
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/experiments/compare", dependencies=[Depends(read_access)])
+    def compare_recorded_experiments(experiment_ids: list[str]):
+        try:
+            return compare_experiments(experiment_ids, config, job_queue, registry)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 

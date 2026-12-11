@@ -92,7 +92,7 @@ class AssetRegistry:
             raise ValueError("Asset ID already exists with different content")
         return self._record(row)
 
-    def search(self, query=None, asset_type=None, project_id=None, pinned=None, limit=100):
+    def search(self, query=None, asset_type=None, project_id=None, pinned=None, limit=100, experiment_id=None):
         if not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
         conditions, values = [], []
@@ -106,6 +106,9 @@ class AssetRegistry:
         if project_id:
             conditions.append("project_id=?")
             values.append(project_id)
+        if experiment_id:
+            conditions.append("experiment_id=?")
+            values.append(experiment_id)
         if pinned is not None:
             conditions.append("pinned=?")
             values.append(int(pinned))

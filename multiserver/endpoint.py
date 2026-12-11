@@ -251,6 +251,22 @@ def job_logs(data):
     return {"log_path": str(path), "content": content}
 
 
+def read_json_asset(data):
+    root = Path(data["root"]).expanduser().resolve(strict=True)
+    relative = Path(data["relative_path"])
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("Asset path must stay inside the configured storage root")
+    path = root / relative
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Asset must be a regular file inside storage")
+    resolved = path.resolve(strict=True)
+    if root not in resolved.parents:
+        raise ValueError("Asset path leaves the configured storage root")
+    if resolved.stat().st_size > data.get("max_bytes", 2 * 1024 * 1024):
+        raise ValueError("JSON asset exceeds the read size limit")
+    return json.loads(resolved.read_text())
+
+
 def resolve_file(root, relative):
     if Path(relative).is_absolute():
         raise ValueError(f"Expected a relative path: {relative}")
@@ -298,6 +314,8 @@ def dispatch(operation, data):
         return cancel_job(data)
     if operation == "job_logs":
         return job_logs(data)
+    if operation == "read_json_asset":
+        return read_json_asset(data)
     root = Path(data["root"])
     final = root / "runs" / data["run_id"]
     if operation == "verify":

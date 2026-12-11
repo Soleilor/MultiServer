@@ -56,6 +56,14 @@ CFG="$HOME/.config/multiserver/cluster.json"
 "$MS" --config "$CFG" jobs schedule
 ```
 
+比较已保存的任务配置和归档指标：
+
+```bash
+"$MS" --config "$CFG" experiments compare EXPERIMENT_ID_A EXPERIMENT_ID_B
+```
+
+比较会读取注册表中的来源字段，并仅从文件名包含 `metrics`、`eval`、`score`、`summary` 或 `result` 的 JSON 资产提取有限大小的数值指标。找不到可读指标时会返回来源信息和读取错误，不会推断数值。
+
 `schedule` 读取实时集群状态，按 GPU 型号与数量、空闲显存、CPU、可用内存、临时盘和节点限制选择节点，并在 SQLite 事务中预留 GPU。已被外部 GPU 进程占用或已由队列预留的 GPU 不会重复分配。SSH 后端无法阻止未登记进程在预留后启动，因此共享集群的严格隔离仍需管理员配置 Slurm/cgroup。
 
 任务 YAML 的执行字段使用参数数组，避免 shell 字符串拼接：
@@ -109,7 +117,7 @@ export MULTISERVER_WRITE_TOKEN="<write-token>"
 multiserver-api
 ```
 
-提供 `/api/cluster`、`/api/jobs`、任务状态、提交、取消、重试、日志、资源预留和执行接口，以及 `/api/assets` 检索、登记、详情和 pin 接口。公开的 `/api/health` 只报告服务可用性。写入操作需要写令牌，查询操作需要读令牌。绑定外部接口前应由部署环境提供 TLS 和令牌保管。
+提供 `/api/cluster`、`/api/jobs`、任务状态、提交、取消、重试、日志、资源预留和执行接口，以及 `/api/experiments/compare` 和 `/api/assets` 检索、登记、详情和 pin 接口。公开的 `/api/health` 只报告服务可用性。写入操作需要写令牌，查询操作需要读令牌。绑定外部接口前应由部署环境提供 TLS 和令牌保管。
 
 在浏览器打开 `http://127.0.0.1:8765/` 使用 Dashboard。总览、节点、任务和资产页面读取这些 API。写入令牌可留空以进行只读浏览。令牌只存于 `sessionStorage`，关闭当前浏览器会话后清除。
 

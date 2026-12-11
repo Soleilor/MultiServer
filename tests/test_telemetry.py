@@ -6,7 +6,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from multiserver.endpoint import dispatch, job_status, launch_job, telemetry
+from multiserver.endpoint import _LOCAL_WORKERS, dispatch, job_status, launch_job, telemetry
 
 
 class TelemetryTests(unittest.TestCase):
@@ -56,6 +56,9 @@ class TelemetryTests(unittest.TestCase):
                 time.sleep(0.05)
             self.assertEqual(state["status"], "succeeded")
             self.assertIn("worker-ok", Path(result["log_path"]).read_text())
+            for worker in _LOCAL_WORKERS[:]:
+                worker.wait(timeout=2)
+                _LOCAL_WORKERS.remove(worker)
 
 
 if __name__ == "__main__":

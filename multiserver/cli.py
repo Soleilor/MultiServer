@@ -21,6 +21,7 @@ import yaml
 from .endpoint import digest, dispatch, resolve_file
 from .assets import AssetRegistry
 from .jobs import JobQueue
+from .experiments import compare_experiments
 
 
 ENDPOINT_SOURCE = Path(__file__).with_name("endpoint.py")
@@ -343,6 +344,10 @@ def parser():
     pin = asset_commands.add_parser("pin", help="protect an asset from retention cleanup")
     pin.add_argument("asset_id")
     pin.add_argument("--unpin", action="store_true")
+    experiments = commands.add_parser("experiments", help="compare recorded experiments")
+    experiment_commands = experiments.add_subparsers(dest="experiments_command", required=True)
+    compare = experiment_commands.add_parser("compare", help="compare configs and registered metrics")
+    compare.add_argument("experiment_ids", nargs="+", metavar="EXPERIMENT_ID")
     commands.add_parser("audit", help="list disk and inode capacity at configured paths")
     asset = commands.add_parser("fetch", help="download and verify a registered asset")
     asset.add_argument("asset_id")
@@ -364,7 +369,9 @@ def main():
         database = config.get("task_database", str(Path.home() / ".local" / "share" / "multiserver" / "jobs.sqlite3"))
         queue = JobQueue(database)
         registry = AssetRegistry(database)
-        if args.command == "assets":
+        if args.command == "experiments":
+            result = compare_experiments(args.experiment_ids, config, queue, registry)
+        elif args.command == "assets":
             if args.assets_command == "register":
                 if args.path.is_symlink():
                     raise ValueError("Asset path must be a regular non-symlink file")
