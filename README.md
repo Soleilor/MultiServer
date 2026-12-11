@@ -85,6 +85,8 @@ resources:
 
 通过 `jobs run-next` 为一个可行任务预留资源并启动远程 worker。Worker 在服务器用户态独立运行，日志和状态保存在节点的 `worker_state_dir`，默认位于 `~/.local/state/multiserver/jobs`。用 `jobs status` 轮询状态、`jobs logs` 读取日志、`jobs cancel` 显式发送终止信号。
 
+若配置 `outputs`，任务成功后 `jobs status`、`jobs list`、API 或 MCP 查询会按该相对路径清单从 Worker 拉回文件，逐一核对大小和 SHA-256，再发布到配置的中心存储并登记来源。归档失败会保留 `artifact_archive_status=failed` 和错误信息，后续状态查询会重试。没有 `outputs` 的任务不会自动归档文件。
+
 共享集群上 SSH 资源预留无法阻止未登记进程在预留之后启动。worker 不会因心跳超时自动重复执行任务。任务启动信息丢失时需要先在节点核对状态文件与进程，再人工恢复或重试。
 
 ## 实验工作流

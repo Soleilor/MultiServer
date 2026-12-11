@@ -185,19 +185,76 @@ def run_next_job(config, queue, password=None):
 
 
 def refresh_job(config, queue, job, password=None):
-    if job["state"] != "running":
-        return job
-    node = node_for_job(config, job)
-    remote = call_endpoint(
-        node["ssh_host"], "job_status", password=password,
-        state_path=job["remote_state_path"],
-    )
-    if remote.get("status") in ("succeeded", "failed", "cancelled"):
-        return queue.finish(job["job_id"], remote["status"])
-    if remote.get("status") == "stale":
-        return queue.finish(job["job_id"], "failed", error="Worker disappeared before recording a terminal state")
-    job["remote"] = remote
+    if job["state"] == "running":
+        node = node_for_job(config, job)
+        remote = call_endpoint(
+            node["ssh_host"], "job_status", password=password,
+            state_path=job["remote_state_path"],
+        )
+        if remote.get("status") in ("succeeded", "failed", "cancelled"):
+            job = queue.finish(job["job_id"], remote["status"])
+        elif remote.get("status") == "stale":
+            return queue.finish(
+                job["job_id"], "failed",
+                error="Worker disappeared before recording a terminal state",
+            )
+        else:
+            job["remote"] = remote
+            return job
+    if job["state"] == "succeeded" and job["spec"].get("outputs"):
+        if job.get("artifact_archive_status") != "uploaded":
+            try:
+                job = archive_job_outputs(config, queue, job, password=password)
+            except Exception as exc:
+                job = queue.set_artifact_archive(
+                    job["job_id"], "failed", error=str(exc)
+                )
     return job
+
+
+def archive_job_outputs(config, queue, job, password=None):
+    spec = job["spec"]
+    outputs = spec.get("outputs", [])
+    if not outputs:
+        return queue.set_artifact_archive(job["job_id"], "not_requested")
+    node = node_for_job(config, job)
+    working_directory = spec.get("working_directory")
+    if not working_directory or not Path(working_directory).is_absolute():
+        raise ValueError("Artifact upload requires an absolute working_directory")
+    run_id = "job-" + job["job_id"]
+    queue.set_artifact_archive(job["job_id"], "uploading", run_id=run_id)
+    with tempfile.TemporaryDirectory(prefix="multiserver-job-archive-") as directory:
+        local_root = Path(directory)
+        for relative in outputs:
+            remote_info = call_endpoint(
+                node["ssh_host"], "inspect_job_output", password=password,
+                working_directory=working_directory, relative_path=relative,
+            )
+            destination = local_root / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            transfer(
+                Path(remote_info["path"]), destination, host=node["ssh_host"],
+                password=password,
+            )
+            if destination.stat().st_size != remote_info["size_bytes"]:
+                raise ValueError("Output size changed during transfer: " + relative)
+            if digest(destination) != remote_info["sha256"]:
+                raise ValueError("Output checksum mismatch after transfer: " + relative)
+        metadata = {
+            "project_id": spec.get("project"),
+            "git_revision": spec.get("git_revision"),
+            "seed": spec.get("seed"),
+            "input_assets": spec.get("inputs", []),
+            "dataset_version": spec.get("dataset_version"),
+            "job_id": job["job_id"],
+        }
+        lock_dir = Path.home() / ".cache" / "multiserver" / "locks"
+        publish(
+            config, run_id, local_root,
+            {"metadata": metadata, "outputs": outputs},
+            lock_dir, password=password,
+        )
+    return queue.set_artifact_archive(job["job_id"], "uploaded", run_id=run_id)
 
 
 def fetch(config, asset_id, cache, password=None):
@@ -419,7 +476,10 @@ def main():
                 spec = yaml.safe_load(args.spec.read_text())
                 result = queue.submit(spec)
             elif args.jobs_command == "list":
-                result = queue.list(state=args.state, limit=args.limit)
+                result = [
+                    refresh_job(config, queue, job, password=password)
+                    for job in queue.list(state=args.state, limit=args.limit)
+                ]
             elif args.jobs_command == "status":
                 result = refresh_job(config, queue, queue.get(args.job_id), password=password)
             elif args.jobs_command == "cancel":

@@ -54,6 +54,26 @@ class JobQueueTests(unittest.TestCase):
         self.assertEqual(first["reserved_gpu_indices"], [1])
         self.assertIsNone(self.queue.reserve_next(cluster))
 
+    def test_job_schema_has_retriable_artifact_archive_state(self):
+        job = self.queue.submit({
+            "name": "archive-output", "working_directory": "/tmp",
+            "command": ["python", "run.py"], "outputs": ["metrics.json"],
+        })
+        archived = self.queue.set_artifact_archive(
+            job["job_id"], "failed", run_id="job-" + job["job_id"], error="network retry"
+        )
+        self.assertEqual(archived["artifact_archive_status"], "failed")
+        self.assertEqual(archived["artifact_run_id"], "job-" + job["job_id"])
+        self.assertEqual(archived["artifact_error"], "network retry")
+
+    def test_rejects_absolute_and_traversing_output_paths(self):
+        for output in ("/tmp/result.pt", "../result.pt"):
+            with self.assertRaisesRegex(ValueError, "safe relative path"):
+                self.queue.submit({
+                    "name": "unsafe", "command": ["true"],
+                    "working_directory": "/tmp", "outputs": [output],
+                })
+
 
 if __name__ == "__main__":
     unittest.main()

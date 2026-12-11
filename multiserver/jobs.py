@@ -30,7 +30,11 @@ class JobQueue:
             )""")
             connection.execute("CREATE INDEX IF NOT EXISTS jobs_state_created ON jobs(state, created_at)")
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(jobs)")}
-            for name, kind in (("remote_state_path", "TEXT"), ("log_path", "TEXT")):
+            for name, kind in (
+                ("remote_state_path", "TEXT"), ("log_path", "TEXT"),
+                ("artifact_archive_status", "TEXT NOT NULL DEFAULT 'not_requested'"),
+                ("artifact_run_id", "TEXT"), ("artifact_error", "TEXT"),
+            ):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
             connection.execute("""CREATE TABLE IF NOT EXISTS reservations (
@@ -68,6 +72,13 @@ class JobQueue:
         for field in ("gpu_count", "min_gpu_memory_mib", "cpu_count", "ram_mib", "scratch_gib"):
             if field in resources and (not isinstance(resources[field], int) or resources[field] < 0):
                 raise ValueError(f"resources.{field} must be a non-negative integer")
+        outputs = spec.get("outputs", [])
+        if not isinstance(outputs, list) or any(not isinstance(path, str) for path in outputs):
+            raise ValueError("outputs must be a list of relative file paths")
+        for output in outputs:
+            path = Path(output)
+            if path.is_absolute() or ".." in path.parts or not path.parts:
+                raise ValueError(f"output must be a safe relative path: {output}")
         job_id = str(uuid.uuid4())
         now = time.time()
         with self._connect() as connection:
@@ -169,6 +180,19 @@ class JobQueue:
         if row is None:
             raise ValueError(f"Unknown job ID: {job_id}")
         return self._record(row)
+
+    def set_artifact_archive(self, job_id, status, run_id=None, error=None):
+        allowed = ("pending", "uploading", "uploaded", "failed", "not_requested")
+        if status not in allowed:
+            raise ValueError("Invalid artifact archive state: " + status)
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE jobs SET artifact_archive_status=?,artifact_run_id=?,artifact_error=?,updated_at=? WHERE job_id=?",
+                (status, run_id, error, time.time(), job_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError(f"Unknown job ID: {job_id}")
+        return self.get(job_id)
 
     def fail_launch(self, job_id, error):
         now = time.time()

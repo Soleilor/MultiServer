@@ -10,7 +10,7 @@ description: Use MultiServer for research cluster status, experiment submission 
 3. Submit experiments with a fixed working directory, command argument array, project, Git revision, seed, input asset IDs, output allowlist, and explicit GPU, CPU, memory, and scratch requirements.
 4. Start one feasible job with `jobs run-next`. Poll `jobs status`, inspect `jobs logs`, and only cancel when cancellation is requested.
 5. Fetch registered assets by version and verify their SHA-256 before use. Reuse the worker cache instead of making uncontrolled dataset copies.
-6. After a job stops writing, archive only listed outputs. Include configuration, metrics, required checkpoint, code revision and input versions. Confirm the archive manifest and register results before considering any local temporary output for cleanup.
+6. If `outputs` is configured, successful job polling automatically fetches only those files, verifies size and SHA-256, publishes them centrally and registers provenance. Review `artifact_archive_status` and its error when polling. Manual archive remains available for completed jobs without an output allowlist.
 7. Compare experiments through `experiments compare`. Report which metrics were actually read and preserve missing metric errors.
 8. Begin cleanup with `storage cleanup --dry-run`. Review the exact manifest, active references, pin state, verified canonical copy and backup status. Apply only an explicitly approved plan ID and verify the audit record.
 9. Historical project directories, raw observations, annotations, unique checkpoints and unknown files are outside managed cache cleanup unless a specific migration manifest and approval cover them.

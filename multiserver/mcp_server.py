@@ -64,7 +64,10 @@ class Gateway:
             query = arguments.get("query", "").lower()
             project = arguments.get("project_id")
             state = arguments.get("state")
-            jobs = self.jobs.list(state=state, limit=arguments.get("limit", 100))
+            jobs = [
+                refresh_job(self.config, self.jobs, job)
+                for job in self.jobs.list(state=state, limit=arguments.get("limit", 100))
+            ]
             return [job for job in jobs if (not query or query in job["name"].lower())
                     and (not project or job["spec"].get("project") == project)]
         if name == "submit_experiment":

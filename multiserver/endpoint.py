@@ -178,7 +178,11 @@ environment.update(p["env"])
 if p["gpu_indices"]:
     environment["CUDA_VISIBLE_DEVICES"] = ",".join(str(index) for index in p["gpu_indices"])
 with open(p["log_path"], "ab", buffering=0) as log:
-    process = subprocess.Popen(p["command"], cwd=p["cwd"], env=environment, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        process = subprocess.Popen(p["command"], cwd=p["cwd"], env=environment, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    except Exception as error:
+        write_state({"job_id":p["job_id"],"status":"failed","host":os.uname().nodename,"worker_pid":os.getpid(),"error":str(error),"log_path":p["log_path"],"finished_at":time.time()})
+        raise SystemExit(1)
     child[0] = process
     write_state({"job_id":p["job_id"],"status":"running","host":os.uname().nodename,"pid":process.pid,"worker_pid":os.getpid(),"log_path":p["log_path"],"started_at":time.time()})
     exit_code = process.wait()
@@ -267,6 +271,14 @@ def read_json_asset(data):
     return json.loads(resolved.read_text())
 
 
+def inspect_job_output(data):
+    root = Path(data["working_directory"]).expanduser().resolve(strict=True)
+    relative = data["relative_path"]
+    path = resolve_file(root, relative)
+    stat = path.stat()
+    return {"path": str(path), "size_bytes": stat.st_size, "sha256": digest(path)}
+
+
 def resolve_file(root, relative):
     if Path(relative).is_absolute():
         raise ValueError(f"Expected a relative path: {relative}")
@@ -316,6 +328,8 @@ def dispatch(operation, data):
         return job_logs(data)
     if operation == "read_json_asset":
         return read_json_asset(data)
+    if operation == "inspect_job_output":
+        return inspect_job_output(data)
     root = Path(data["root"])
     final = root / "runs" / data["run_id"]
     if operation == "verify":

@@ -60,6 +60,28 @@ class TelemetryTests(unittest.TestCase):
                 worker.wait(timeout=2)
                 _LOCAL_WORKERS.remove(worker)
 
+    def test_remote_runner_records_command_start_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = launch_job({
+                "job_id": "22345678-1234-1234-1234-123456789abc",
+                "command": [directory + "/missing-executable"],
+                "working_directory": directory,
+                "state_dir": directory + "/state",
+                "env": {},
+                "gpu_indices": [],
+            })
+            state = {"status": "starting"}
+            for _ in range(100):
+                state = job_status({"state_path": result["state_path"]})
+                if state.get("status") in ("failed", "succeeded"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(state["status"], "failed")
+            self.assertIn("No such file", state["error"])
+            for worker in _LOCAL_WORKERS[:]:
+                worker.wait(timeout=2)
+                _LOCAL_WORKERS.remove(worker)
+
 
 if __name__ == "__main__":
     unittest.main()
