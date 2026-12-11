@@ -1,8 +1,6 @@
 (() => {
   const $ = (selector) => document.querySelector(selector);
   const state = { page: 'overview', jobs: [], assets: [], nodes: {}, jobState: '', cleanupPlan: null, busy: false };
-  const readToken = sessionStorage.getItem('multiserver.read') || '';
-  const writeToken = sessionStorage.getItem('multiserver.write') || '';
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   const bytes = (value) => {
     if (value == null) return '—';
@@ -14,9 +12,7 @@
   const statusLabel = {online:'在线',offline:'离线',queued:'排队中',running:'运行中',succeeded:'已完成',failed:'失败',cancelled:'已取消',orphaned:'需检查'};
   const pill = (status) => `<span class="status-pill ${esc(status)}">${esc(statusLabel[status] || status || '未知')}</span>`;
   async function api(path, options = {}, write = false) {
-    const token = write ? sessionStorage.getItem('multiserver.write') : sessionStorage.getItem('multiserver.read');
-    if (!token) throw new Error(write ? '请先填写写入令牌' : '请先填写只读令牌');
-    const response = await fetch(path, { ...options, headers: { ...(options.body ? {'Content-Type':'application/json'} : {}), Authorization: `Bearer ${token}`, ...(options.headers || {}) } });
+    const response = await fetch(path, { ...options, headers: { ...(options.body ? {'Content-Type':'application/json'} : {}), ...(options.headers || {}) } });
     const body = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(body.detail || `请求失败 (${response.status})`);
     return body;
@@ -96,22 +92,24 @@
   async function refreshAll() {
     if (state.busy) return; state.busy = true;
     try {
-      const [nodes,jobs,assets] = await Promise.all([api('/api/cluster'),api('/api/jobs?limit=100'),api('/api/assets?limit=100')]);
-      state.nodes=nodes;state.jobs=jobs;state.assets=assets;
+      const results=await Promise.allSettled([api('/api/cluster'),api('/api/jobs?limit=100'),api('/api/assets?limit=100')]);
+      const errors=[];
+      if(results[0].status==='fulfilled')state.nodes=results[0].value;else errors.push('服务器状态：'+results[0].reason.message);
+      if(results[1].status==='fulfilled')state.jobs=results[1].value;else errors.push('任务列表：'+results[1].reason.message);
+      if(results[2].status==='fulfilled')state.assets=results[2].value;else errors.push('资产列表：'+results[2].reason.message);
       renderCluster();renderJobs();renderAssets();renderMetrics();renderStorage();
       $('#last-updated').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
-    } catch (error) { toast(error.message,true); if (error.message.includes('401')) disconnect(); }
+      if(errors.length)toast(errors.join(' · '),true);
+    } catch (error) { toast(error.message,true); }
     finally { state.busy=false; }
   }
-  function disconnect() { sessionStorage.removeItem('multiserver.read');sessionStorage.removeItem('multiserver.write');$('#app').classList.add('hidden');$('#login').classList.remove('hidden'); }
   function showPage(page) { state.page=page;document.querySelectorAll('.page').forEach(el=>el.classList.toggle('hidden',el.id!==`page-${page}`));document.querySelectorAll('.nav-item').forEach(el=>el.classList.toggle('active',el.dataset.page===page));$('#page-crumb').textContent={overview:'总览',cluster:'计算节点',jobs:'实验任务',assets:'研究资产',storage:'存储与清理'}[page];history.replaceState(null,'','#'+page); }
   function openDetails(title,body,eyebrow='DETAILS') { $('#detail-title').textContent=title;$('#detail-eyebrow').textContent=eyebrow;$('#detail-body').textContent=typeof body==='string'?body:JSON.stringify(body,null,2);$('#detail-dialog').showModal(); }
-  $('#login-form').addEventListener('submit',async event=>{event.preventDefault();sessionStorage.setItem('multiserver.read',$('#read-token').value);sessionStorage.setItem('multiserver.write',$('#write-token').value);try{await api('/api/cluster');$('#login').classList.add('hidden');$('#app').classList.remove('hidden');await refreshAll();}catch(error){toast(error.message,true);}});
-  if(readToken){$('#read-token').value=readToken;$('#write-token').value=writeToken;$('#login-form').requestSubmit();}
+  refreshAll();
   document.querySelectorAll('.nav-item').forEach(button=>button.addEventListener('click',()=>showPage(button.dataset.page)));
   document.querySelectorAll('[data-goto]').forEach(button=>button.addEventListener('click',()=>showPage(button.dataset.goto)));
   document.querySelectorAll('[data-action="new-job"]').forEach(button=>button.addEventListener('click',()=>$('#job-dialog').showModal()));
-  $('#disconnect').addEventListener('click',disconnect);$('#refresh').addEventListener('click',refreshAll);
+  $('#disconnect').addEventListener('click',refreshAll);$('#refresh').addEventListener('click',refreshAll);
   $('#job-filters').addEventListener('click',event=>{const button=event.target.closest('[data-state]');if(!button)return;state.jobState=button.dataset.state;$('#job-filters').querySelectorAll('button').forEach(item=>item.classList.toggle('selected',item===button));renderJobs();});
   $('#jobs-table').addEventListener('click',async event=>{const button=event.target.closest('[data-job-action]');if(!button)return;try{if(button.dataset.jobAction==='logs'){const result=await api(`/api/jobs/${encodeURIComponent(button.dataset.job)}/logs`);openDetails('任务日志',result.content,'JOB LOG');}else{await api(`/api/jobs/${encodeURIComponent(button.dataset.job)}/cancel`,{method:'POST'},true);toast('已发送取消请求');await refreshAll();}}catch(error){toast(error.message,true);}});
   $('#assets-table').addEventListener('click',async event=>{const button=event.target.closest('[data-asset]');if(!button)return;try{const pinned=button.dataset.pinned!=='true';await api(`/api/assets/${encodeURIComponent(button.dataset.asset)}/pin?pinned=${pinned}`,{method:'POST'},true);await refreshAll();toast(pinned?'资产已固定':'已取消固定');}catch(error){toast(error.message,true);}});
