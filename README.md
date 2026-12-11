@@ -4,7 +4,7 @@
 
 ## 部署
 
-控制端和参与传输的计算节点需要 Python 3.9+、OpenSSH 客户端和 rsync 3.x。存储端需要 Python 3.9+、SSH 服务和 rsync 3.x。SSH 别名配置在执行命令的机器上，需预先使用已有账号验证主机指纹和非交互登录。仅做远程盘点时，远端需要 Python 和系统的 `df`、`du`。
+控制端和参与传输的计算节点需要 Python 3.9+、OpenSSH 客户端和 rsync 3.x。密码登录还需安装 `sshpass`。存储端需要 Python 3.9+、SSH 服务和 rsync 3.x。SSH 别名配置在执行命令的机器上。首次连接先核对主机指纹。仅做远程盘点时，远端需要 Python 和系统的 `df`、`du`。
 
 ```bash
 git clone https://github.com/Soleilor/MultiServer.git
@@ -27,11 +27,17 @@ CFG="$HOME/.config/multiserver/cluster.json"
 "$MS" --config "$CFG" audit > inventory.json
 ```
 
+若节点使用密码认证，在子命令前添加 `--password-auth`。CLI 会在终端提示输入密码，并通过 `sshpass` 的环境传递方式调用 SSH 和 rsync，密码不写入配置文件或进程参数：
+
+```bash
+"$MS" --config "$CFG" --password-auth audit
+```
+
 `audit_paths` 返回容量、可用空间、可用 inode 和挂载信息。`usage_paths` 可选，逐个运行限定在同一文件系统内的 `du`，用于盘点归档、项目副本和缓存等已知目录。大目录扫描有额外 I/O 开销，建议按需配置。部分路径或节点失败时仍输出可读取结果，退出码为 1。
 
 ## 实验工作流
 
-在选定计算节点上安装本工具并使用同样的命令变量。按资源和任务状态选择节点，并在该节点用现有的方式启动实验。
+在选定计算节点上安装本工具并使用同样的命令变量。v0.1 由使用者按资源和任务状态选择节点，并在该节点用现有的方式启动实验。
 
 ```bash
 "$MS" --config "$CFG" fetch dataset-v1 --cache "$HOME/.cache/multiserver/assets"

@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 
+import getpass
+
 from .endpoint import digest, dispatch, resolve_file
 
 
@@ -35,51 +37,80 @@ def absolute_path(value):
     return path
 
 
-def call_endpoint(host, operation, **data):
+def run_ssh(host, remote_command, password=None):
+    alias = identifier(host)
+    command = ["ssh", "-o", "ConnectTimeout=8", alias, remote_command]
+    if password is None:
+        return subprocess.run(command, check=True, text=True, capture_output=True).stdout
+    command[2:2] = [
+        "-o", "PreferredAuthentications=password,keyboard-interactive",
+        "-o", "PubkeyAuthentication=no",
+    ]
+    environment = os.environ.copy()
+    environment["SSHPASS"] = password
+    process = subprocess.run(
+        ["sshpass", "-e", *command],
+        check=False, text=True, capture_output=True, env=environment,
+    )
+    if process.returncode:
+        raise RuntimeError(
+            f"SSH failed for {alias} with exit status {process.returncode}: "
+            f"{process.stderr.strip()}"
+        )
+    return process.stdout
+
+
+def call_endpoint(host, operation, password=None, **data):
     if host is None:
         return dispatch(operation, data)
     command = shlex.join([
         "python3", "-c", ENDPOINT_SOURCE.read_text(), operation,
     ])
-    output = subprocess.check_output(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", identifier(host), command],
-        input=json.dumps(data), text=True,
-    )
+    output = run_ssh(host, command, password=password)
     return json.loads(output)
 
 
-def transfer(source, target, *, host=None, upload=False, resume=False):
+def transfer(source, target, *, host=None, upload=False, resume=False, password=None):
     command = ["rsync"]
     if resume:
         command += ["--partial", "--checksum"]
     if host is not None:
-        command += ["--protect-args", "-e", "ssh -o BatchMode=yes -o ConnectTimeout=8"]
+        command += ["--protect-args", "-e", "ssh -o ConnectTimeout=8"]
         alias = identifier(host)
         if upload:
             target = f"{alias}:{target}"
         else:
             source = f"{alias}:{source}"
     # Keep stdout available for the CLI's JSON result.
-    subprocess.run([*command, "--", str(source), str(target)], check=True, stdout=sys.stderr)
+    args = [*command, "--", str(source), str(target)]
+    if password is None:
+        subprocess.run(args, check=True, stdout=sys.stderr)
+    else:
+        # rsync invokes SSH itself, so pass the password only through sshpass's
+        # inherited environment rather than putting it in argv or a config file.
+        environment = os.environ.copy()
+        environment["SSHPASS"] = password
+        environment["RSYNC_RSH"] = "sshpass -e ssh -o ConnectTimeout=8"
+        subprocess.run(args, check=True, stdout=sys.stderr, env=environment)
 
 
-def audit(config):
+def audit(config, password=None):
     def inspect(item):
         node_id, node = item
         try:
             roots = [str(absolute_path(path)) for path in node["audit_paths"]]
             usage = [str(absolute_path(path)) for path in node.get("usage_paths", [])]
             return node_id, call_endpoint(
-                node.get("ssh_host"), "inventory", roots=roots, usage_paths=usage
+                node.get("ssh_host"), "inventory", password=password, roots=roots, usage_paths=usage
             )
-        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
             return node_id, {"error": str(exc)}
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         return dict(pool.map(inspect, config["nodes"].items()))
 
 
-def fetch(config, asset_id, cache):
+def fetch(config, asset_id, cache, password=None):
     asset = config["assets"][identifier(asset_id)]
     checksum = asset["sha256"]
     if not SHA256.fullmatch(checksum):
@@ -94,7 +125,7 @@ def fetch(config, asset_id, cache):
     os.close(fd)
     temporary = Path(filename)
     try:
-        transfer(remote_path, temporary, host=config["storage"].get("ssh_host"))
+        transfer(remote_path, temporary, host=config["storage"].get("ssh_host"), password=password)
         if digest(temporary) != checksum:
             raise ValueError(f"Downloaded asset checksum does not match: {asset_id}")
         temporary.replace(target)
@@ -136,7 +167,7 @@ def run_lock(cache, run_id):
         lock.rmdir()
 
 
-def publish(config, run_id, source, spec, lock_dir):
+def publish(config, run_id, source, spec, lock_dir, password=None):
     run_id = identifier(run_id)
     source = source.resolve(strict=True)
     archive = config["storage"]
@@ -147,19 +178,20 @@ def publish(config, run_id, source, spec, lock_dir):
     stage_key = hashlib.sha256(worker_source.encode()).hexdigest()
     params = {"root": root, "run_id": run_id, "manifest": manifest, "stage_key": stage_key}
     with run_lock(lock_dir, run_id):
-        if call_endpoint(host, "status", **params):
+        if call_endpoint(host, "status", password=password, **params):
             return {"run_id": run_id, "path": str(Path(root) / "runs" / run_id), "existing": True}
-        stage = Path(call_endpoint(host, "prepare", **params))
+        stage = Path(call_endpoint(host, "prepare", password=password, **params))
         for entry in manifest["files"]:
             relative = entry["path"]
-            transfer(source / relative, stage / relative, host=host, upload=True, resume=True)
-        destination = call_endpoint(host, "commit", **params)
+            transfer(source / relative, stage / relative, host=host, upload=True, resume=True, password=password)
+        destination = call_endpoint(host, "commit", password=password, **params)
     return {"run_id": run_id, "path": destination, "existing": False}
 
 
 def parser():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--config", type=Path, required=True)
+    cli.add_argument("--password-auth", action="store_true", help="prompt locally for an SSH password")
     commands = cli.add_subparsers(dest="command", required=True)
     commands.add_parser("audit", help="list disk and inode capacity at configured paths")
     asset = commands.add_parser("fetch", help="download and verify a registered asset")
@@ -178,17 +210,18 @@ def main():
     args = parser().parse_args()
     try:
         config = json.loads(args.config.read_text())
+        password = getpass.getpass("SSH password (used in memory only): ") if args.password_auth else None
         if args.command == "audit":
-            result = audit(config)
+            result = audit(config, password=password)
         elif args.command == "fetch":
-            result = fetch(config, args.asset_id, args.cache)
+            result = fetch(config, args.asset_id, args.cache, password=password)
         elif args.command == "publish":
             lock_dir = Path.home() / ".cache" / "multiserver" / "locks"
-            result = publish(config, args.run_id, args.source, json.loads(args.spec.read_text()), lock_dir)
+            result = publish(config, args.run_id, args.source, json.loads(args.spec.read_text()), lock_dir, password=password)
         else:
             archive = config["storage"]
             result = call_endpoint(
-                archive.get("ssh_host"), "verify",
+                archive.get("ssh_host"), "verify", password=password,
                 root=str(absolute_path(archive["root"])), run_id=identifier(args.run_id),
             )
         print(json.dumps(result, ensure_ascii=False, indent=2))
