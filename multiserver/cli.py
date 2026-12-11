@@ -40,20 +40,26 @@ def absolute_path(value):
 
 def run_ssh(host, remote_command, password=None, input_data=None):
     alias = identifier(host)
-    command = ["ssh", "-o", "ConnectTimeout=8", alias, remote_command]
     if password is None:
+        command = [
+            "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+            alias, remote_command,
+        ]
         return subprocess.run(
-            command, check=True, text=True, capture_output=True, input=input_data
+            command, check=True, text=True, capture_output=True, input=input_data,
+            timeout=25,
         ).stdout
-    command[2:2] = [
+    command = [
+        "ssh", "-o", "ConnectTimeout=8",
         "-o", "PreferredAuthentications=password,keyboard-interactive",
-        "-o", "PubkeyAuthentication=no",
+        "-o", "PubkeyAuthentication=no", alias, remote_command,
     ]
     environment = os.environ.copy()
     environment["SSHPASS"] = password
     process = subprocess.run(
         ["sshpass", "-e", *command],
         check=False, text=True, capture_output=True, env=environment, input=input_data,
+        timeout=25,
     )
     if process.returncode:
         raise RuntimeError(
@@ -109,8 +115,26 @@ def audit(config, password=None):
             return node_id, call_endpoint(
                 node.get("ssh_host"), "inventory", password=password, roots=roots, usage_paths=usage
             )
-        except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             return node_id, {"error": str(exc)}
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(pool.map(inspect, config["nodes"].items()))
+
+
+def cluster_status(config, password=None):
+    def inspect(item):
+        node_id, node = item
+        try:
+            roots = [str(absolute_path(path)) for path in node["audit_paths"]]
+            result = call_endpoint(
+                node.get("ssh_host"), "telemetry", password=password, roots=roots
+            )
+            result["node_id"] = node_id
+            result["status"] = "online"
+            return node_id, result
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            return node_id, {"node_id": node_id, "status": "offline", "error": str(exc)}
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         return dict(pool.map(inspect, config["nodes"].items()))
@@ -199,6 +223,9 @@ def parser():
     cli.add_argument("--config", type=Path, required=True)
     cli.add_argument("--password-auth", action="store_true", help="prompt locally for an SSH password")
     commands = cli.add_subparsers(dest="command", required=True)
+    cluster = commands.add_parser("cluster", help="inspect registered compute nodes")
+    cluster_commands = cluster.add_subparsers(dest="cluster_command", required=True)
+    cluster_commands.add_parser("status", help="read live CPU, memory, GPU and disk status")
     commands.add_parser("audit", help="list disk and inode capacity at configured paths")
     asset = commands.add_parser("fetch", help="download and verify a registered asset")
     asset.add_argument("asset_id")
@@ -217,7 +244,9 @@ def main():
     try:
         config = json.loads(args.config.read_text())
         password = getpass.getpass("SSH password (used in memory only): ") if args.password_auth else None
-        if args.command == "audit":
+        if args.command == "cluster":
+            result = cluster_status(config, password=password)
+        elif args.command == "audit":
             result = audit(config, password=password)
         elif args.command == "fetch":
             result = fetch(config, args.asset_id, args.cache, password=password)
@@ -231,6 +260,10 @@ def main():
                 root=str(absolute_path(archive["root"])), run_id=identifier(args.run_id),
             )
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        if args.command == "cluster" and any(
+            node.get("status") != "online" for node in result.values()
+        ):
+            return 1
         if args.command == "audit" and any(
             isinstance(node, dict) or any("error" in path for path in node)
             for node in result.values()

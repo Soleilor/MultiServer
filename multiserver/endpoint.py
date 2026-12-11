@@ -45,6 +45,72 @@ def inventory(roots, usage_paths):
     return results
 
 
+def telemetry(roots):
+    memory = {}
+    try:
+        with open("/proc/meminfo", "r") as stream:
+            for line in stream:
+                key, value = line.split(":", 1)
+                if key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                    memory[key] = int(value.strip().split()[0]) * 1024
+    except OSError:
+        pass
+
+    gpus = []
+    try:
+        output = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,name,uuid,utilization.gpu,memory.total,memory.used,temperature.gpu,power.draw", "--format=csv,noheader,nounits"],
+            universal_newlines=True, stderr=subprocess.DEVNULL, timeout=5,
+        )
+        for line in output.splitlines():
+            fields = [field.strip() for field in line.split(",")]
+            if len(fields) == 8:
+                gpus.append({
+                    "index": int(fields[0]), "name": fields[1], "uuid": fields[2],
+                    "utilization_percent": _number(fields[3]),
+                    "memory_total_mib": _number(fields[4]),
+                    "memory_used_mib": _number(fields[5]),
+                    "temperature_c": _number(fields[6]), "power_w": _number(fields[7]),
+                })
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
+        pass
+
+    processes = []
+    try:
+        output = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,process_name,used_memory", "--format=csv,noheader,nounits"],
+            universal_newlines=True, stderr=subprocess.DEVNULL, timeout=5,
+        )
+        for line in output.splitlines():
+            fields = [field.strip() for field in line.split(",", 3)]
+            if len(fields) == 4:
+                processes.append({
+                    "gpu_uuid": fields[0], "pid": int(fields[1]),
+                    "process_name": fields[2], "memory_used_mib": _number(fields[3]),
+                })
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError):
+        pass
+
+    disks = inventory(roots, [])
+    return {
+        "hostname": __import__("socket").gethostname(),
+        "timestamp": __import__("time").time(),
+        "cpu_count": os.cpu_count(),
+        "load_average": list(os.getloadavg()) if hasattr(os, "getloadavg") else None,
+        "memory": memory,
+        "gpus": gpus,
+        "gpu_processes": processes,
+        "disks": disks,
+    }
+
+
+def _number(value):
+    try:
+        return float(value) if "." in value else int(value)
+    except ValueError:
+        return None
+
+
 def resolve_file(root, relative):
     if Path(relative).is_absolute():
         raise ValueError(f"Expected a relative path: {relative}")
@@ -82,6 +148,8 @@ def published(directory, manifest):
 def dispatch(operation, data):
     if operation == "inventory":
         return inventory(data["roots"], data["usage_paths"])
+    if operation == "telemetry":
+        return telemetry(data["roots"])
     root = Path(data["root"])
     final = root / "runs" / data["run_id"]
     if operation == "verify":
