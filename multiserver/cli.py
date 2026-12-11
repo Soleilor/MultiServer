@@ -16,8 +16,10 @@ import sys
 import tempfile
 
 import getpass
+import yaml
 
 from .endpoint import digest, dispatch, resolve_file
+from .jobs import JobQueue
 
 
 ENDPOINT_SOURCE = Path(__file__).with_name("endpoint.py")
@@ -226,6 +228,19 @@ def parser():
     cluster = commands.add_parser("cluster", help="inspect registered compute nodes")
     cluster_commands = cluster.add_subparsers(dest="cluster_command", required=True)
     cluster_commands.add_parser("status", help="read live CPU, memory, GPU and disk status")
+    jobs = commands.add_parser("jobs", help="submit and inspect persistent experiment jobs")
+    job_commands = jobs.add_subparsers(dest="jobs_command", required=True)
+    submit = job_commands.add_parser("submit", help="submit a YAML experiment specification")
+    submit.add_argument("spec", type=Path)
+    listing = job_commands.add_parser("list", help="list persisted jobs")
+    listing.add_argument("--state", choices=("queued", "running", "succeeded", "failed", "cancelled"))
+    listing.add_argument("--limit", type=int, default=100)
+    status = job_commands.add_parser("status", help="show one job")
+    status.add_argument("job_id")
+    cancel = job_commands.add_parser("cancel", help="cancel a queued job")
+    cancel.add_argument("job_id")
+    retry = job_commands.add_parser("retry", help="create a new queued attempt from a failed job")
+    retry.add_argument("job_id")
     commands.add_parser("audit", help="list disk and inode capacity at configured paths")
     asset = commands.add_parser("fetch", help="download and verify a registered asset")
     asset.add_argument("asset_id")
@@ -244,7 +259,21 @@ def main():
     try:
         config = json.loads(args.config.read_text())
         password = getpass.getpass("SSH password (used in memory only): ") if args.password_auth else None
-        if args.command == "cluster":
+        database = config.get("task_database", str(Path.home() / ".local" / "share" / "multiserver" / "jobs.sqlite3"))
+        queue = JobQueue(database)
+        if args.command == "jobs":
+            if args.jobs_command == "submit":
+                spec = yaml.safe_load(args.spec.read_text())
+                result = queue.submit(spec)
+            elif args.jobs_command == "list":
+                result = queue.list(state=args.state, limit=args.limit)
+            elif args.jobs_command == "status":
+                result = queue.get(args.job_id)
+            elif args.jobs_command == "cancel":
+                result = queue.cancel(args.job_id)
+            else:
+                result = queue.retry(args.job_id)
+        elif args.command == "cluster":
             result = cluster_status(config, password=password)
         elif args.command == "audit":
             result = audit(config, password=password)

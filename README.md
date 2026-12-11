@@ -43,6 +43,20 @@ CFG="$HOME/.config/multiserver/cluster.json"
 
 该命令报告在线状态、主机名、CPU 数量与负载、`/proc/meminfo` 内存数据、GPU 利用率与显存、GPU 计算进程和配置的磁盘容量。GPU 数据通过 `nvidia-smi` 读取。节点没有 NVIDIA GPU、未安装驱动或查询超时时，GPU 列表为空，其他遥测仍可返回。
 
+## 持久化任务队列
+
+任务以 SQLite 存储在控制端 `~/.local/share/multiserver/jobs.sqlite3`，也可在配置中指定 `task_database`。提交 YAML 文件，至少包含 `name`。可选字段包含 `command`、`project`、`git_revision`、`seed`、`inputs`、`outputs`、`depends_on` 和 `resources`。资源字段包括 `gpu_type`、`gpu_count`、`min_gpu_memory_mib`、`cpu_count`、`ram_mib`、`scratch_gib` 和 `node_restrictions`。
+
+```bash
+"$MS" --config "$CFG" jobs submit experiment.yaml
+"$MS" --config "$CFG" jobs list --state queued
+"$MS" --config "$CFG" jobs status JOB_ID
+"$MS" --config "$CFG" jobs cancel JOB_ID
+"$MS" --config "$CFG" jobs retry JOB_ID
+```
+
+当前队列负责持久化提交和状态查询。`cancel` 只允许取消尚未派发的 queued 任务；此版本还没有 worker 执行器，因此新提交任务保持 queued，调度和运行日志接口将在 SSH worker 后端接入。
+
 ## 实验工作流
 
 在选定计算节点上安装本工具并使用同样的命令变量。v0.1 由使用者按资源和任务状态选择节点，并在该节点用现有的方式启动实验。
