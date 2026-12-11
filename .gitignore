@@ -6,3 +6,4 @@ build/
 dist/
 *.local.json
 inventory.json
+.DS_Store
