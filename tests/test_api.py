@@ -17,7 +17,10 @@ class ApiTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         root = Path(self.temp.name)
         self.config = root / "config.json"
-        self.config.write_text(json.dumps({"nodes": {}, "assets": {}}))
+        (root / "cache").mkdir()
+        self.config.write_text(json.dumps({
+            "nodes": {}, "assets": {}, "managed_cache_roots": [str(root / "cache")],
+        }))
         self.queue = JobQueue(root / "jobs.sqlite3")
         self.client = TestClient(create_app(self.config, self.queue))
         self.tokens = patch.dict(os.environ, {
@@ -72,6 +75,16 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(listed.json()[0]["asset_id"], asset_id)
         pinned = self.client.post("/api/assets/{}/pin".format(asset_id), headers=headers)
         self.assertTrue(pinned.json()["pinned"])
+
+    def test_cleanup_preview_requires_write_scope_and_only_creates_a_plan(self):
+        denied = self.client.post("/api/storage/cleanup/preview",
+                                  headers={"Authorization": "Bearer read-secret"})
+        self.assertEqual(denied.status_code, 401)
+        preview = self.client.post("/api/storage/cleanup/preview",
+                                   headers={"Authorization": "Bearer write-secret"})
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(preview.json()["candidates"], [])
+        self.assertEqual(preview.json()["status"], "preview")
 
 
 if __name__ == "__main__":

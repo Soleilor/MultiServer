@@ -15,6 +15,7 @@ from .cli import cluster_status, refresh_job, run_next_job
 from .assets import AssetRegistry
 from .jobs import JobQueue
 from .experiments import compare_experiments
+from .lifecycle import CleanupManager
 
 
 class JobSubmission(BaseModel):
@@ -47,6 +48,11 @@ class AssetRegistration(BaseModel):
     backup_status: str = "unknown"
 
 
+class CleanupApproval(BaseModel):
+    plan_id: str
+    confirmation: str
+
+
 def create_app(config_path=None, queue=None):
     path = Path(config_path or os.environ.get("MULTISERVER_CONFIG", ""))
     if not str(path):
@@ -58,10 +64,16 @@ def create_app(config_path=None, queue=None):
     )
     job_queue = queue or JobQueue(database)
     registry = AssetRegistry(database)
+    cleanup_roots = config.get("managed_cache_roots", [])
+    cleanup = CleanupManager(
+        database, cleanup_roots, config.get("cleanup_retention_days", 30),
+        config.get("cleanup_plan_dir"),
+    ) if cleanup_roots else None
     app = FastAPI(title="MultiServer API", version="0.1.0")
     app.state.config = config
     app.state.queue = job_queue
     app.state.assets = registry
+    app.state.cleanup = cleanup
     dashboard = Path(__file__).with_name("dashboard")
     app.mount("/dashboard", StaticFiles(directory=dashboard), name="dashboard")
 
@@ -89,6 +101,21 @@ def create_app(config_path=None, queue=None):
     @app.get("/api/cluster", dependencies=[Depends(read_access)])
     def get_cluster():
         return cluster_status(config)
+
+    @app.post("/api/storage/cleanup/preview", dependencies=[Depends(write_access)])
+    def preview_storage_cleanup():
+        if cleanup is None:
+            raise HTTPException(status_code=409, detail="managed_cache_roots are not configured")
+        return cleanup.preview()
+
+    @app.post("/api/storage/cleanup/apply", dependencies=[Depends(write_access)])
+    def apply_storage_cleanup(approval: CleanupApproval):
+        if cleanup is None:
+            raise HTTPException(status_code=409, detail="managed_cache_roots are not configured")
+        try:
+            return cleanup.apply(approval.plan_id, approval.confirmation)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
 
     @app.get("/api/jobs", dependencies=[Depends(read_access)])
     def list_jobs(state=None, limit=100):

@@ -106,6 +106,17 @@ resources:
 
 历史数据清理与独立备份仍由使用者管理。首次迁移历史文件前，应盘点活跃任务依赖和唯一副本。
 
+## Managed cache cleanup
+
+清理器只遍历私有配置中明确列出的 `managed_cache_roots`。候选文件必须超过 `cleanup_retention_days`（默认 30 天），与已验证 canonical asset 校验值相同，且没有队列任务、运行任务或 pin 引用。清理计划包含精确路径、大小、inode、mtime 和 SHA-256，执行前会重新检查文件、资产副本及活跃引用，并用 `lsof` 或 `fuser` 确认文件没有打开句柄。
+
+```bash
+"$MS" --config "$CFG" storage cleanup --dry-run
+"$MS" --config "$CFG" storage cleanup --apply PLAN_ID
+```
+
+执行命令后，终端会要求输入精确的 `DELETE PLAN_ID` 确认。清理仅对配置的缓存目录生效，不会将历史项目目录当作缓存。每次删除前后都会将清单事件同步写入本地审计日志。API 与 MCP 也提供预览和带计划 ID 确认的执行接口。
+
 ## REST API
 
 API 使用单独的只读和写入 Bearer Token。令牌从环境变量读取，不放在配置文件或仓库。默认只监听本机回环地址：
@@ -135,7 +146,7 @@ REST API 的资产登记接受调用者提供的校验值，并将校验状态�
 
 ## MCP Server
 
-`multiserver-mcp` exposes the same cluster, task, experiment, asset and archive operations over MCP stdio. Set `MULTISERVER_CONFIG` in the MCP host environment to the private cluster configuration. Read-only tools are annotated read-only. Task submission, execution, cancellation and archive publishing are separate write tools. Cleanup is preview-only and reports review requirements without deleting files.
+`multiserver-mcp` exposes the same cluster, task, experiment, asset and archive operations over MCP stdio. Set `MULTISERVER_CONFIG` in the MCP host environment to the private cluster configuration. Read-only tools are annotated read-only. Task submission, execution, cancellation, archive publishing and exact-manifest cleanup are separate write tools. Cleanup previews the full manifest and requires an exact plan ID confirmation before removal.
 
 Example Codex MCP server entry:
 

@@ -10,8 +10,12 @@ class McpTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         root = Path(self.temp.name)
+        (root / "cache").mkdir()
         self.config = root / "cluster.json"
-        self.config.write_text(json.dumps({"nodes": {}, "assets": {}, "task_database": str(root / "state.sqlite3")}))
+        self.config.write_text(json.dumps({
+            "nodes": {}, "assets": {}, "task_database": str(root / "state.sqlite3"),
+            "managed_cache_roots": [str(root / "cache")],
+        }))
         self.gateway = Gateway(self.config)
 
     def tearDown(self):
@@ -37,10 +41,10 @@ class McpTests(unittest.TestCase):
         self.assertEqual(found[0]["job_id"], submitted["job_id"])
         self.assertEqual(found[0]["state"], "queued")
 
-    def test_cleanup_preview_never_marks_files_deletable_without_policy(self):
+    def test_cleanup_preview_writes_plan_without_deleting_files(self):
         result = self.gateway.call("preview_cleanup", {})
-        self.assertEqual(result["deletion_candidates"], [])
-        self.assertIn("No files are deleted", result["reason"])
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["status"], "preview")
 
     def test_mcp_initialize_and_tools_list(self):
         init = dispatch_message({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}, self.gateway, [False])

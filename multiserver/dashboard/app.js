@@ -1,6 +1,6 @@
 (() => {
   const $ = (selector) => document.querySelector(selector);
-  const state = { page: 'overview', jobs: [], assets: [], nodes: {}, jobState: '', busy: false };
+  const state = { page: 'overview', jobs: [], assets: [], nodes: {}, jobState: '', cleanupPlan: null, busy: false };
   const readToken = sessionStorage.getItem('multiserver.read') || '';
   const writeToken = sessionStorage.getItem('multiserver.write') || '';
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
@@ -76,18 +76,34 @@
     ];
     $('#metrics').innerHTML = metrics.map(([label,value,foot])=>`<div class="metric"><div class="metric-label">${label}</div><div class="metric-main"><span class="metric-value">${value}</span><span class="metric-unit">${label==='服务器在线'?'节点':''}</span></div><div class="metric-foot">${foot}</div></div>`).join('');
   }
+  function renderStorage() {
+    const disks=Object.entries(state.nodes).flatMap(([nodeId,node])=>(node.disks||[]).filter(disk=>Number.isFinite(Number(disk.capacity_bytes))&&Number.isFinite(Number(disk.available_bytes))).map(disk=>({nodeId,...disk})));
+    const capacity=disks.reduce((sum,disk)=>sum+(Number(disk.capacity_bytes)||0),0);
+    const available=disks.reduce((sum,disk)=>sum+(Number(disk.available_bytes)||0),0);
+    const pressure=disks.filter(disk=>disk.capacity_bytes&&disk.available_bytes/disk.capacity_bytes<.1).length;
+    $('#storage-summary').innerHTML=[['监控挂载点',disks.length,'集群遥测'],['总容量',bytes(capacity),'登记挂载点'],['可用空间',bytes(available),'statvfs 实时值'],['低空间告警',pressure,'剩余空间低于 10%']].map(([label,value,foot])=>`<div class="metric"><div class="metric-label">${label}</div><div class="metric-main"><span class="metric-value">${value}</span></div><div class="metric-foot">${foot}</div></div>`).join('');
+    $('#storage-disks').innerHTML=disks.map(disk=>{const used=disk.capacity_bytes-disk.available_bytes;const pct=disk.capacity_bytes?Math.round(used/disk.capacity_bytes*100):0;return `<div class="disk-row large"><span class="disk-path">${esc(disk.nodeId)} · ${esc(disk.path)}</span><div class="progress"><i style="width:${pct}%;background:${pct>95?'#c95e52':''}"></i></div><span class="disk-used">${bytes(used)} / ${bytes(disk.capacity_bytes)}</span><span class="disk-percent">${pct}%</span></div>`}).join('')||'<div class="empty">没有磁盘遥测</div>';
+    renderCleanupPlan();
+  }
+  function renderCleanupPlan() {
+    const plan=state.cleanupPlan;
+    $('#apply-cleanup').classList.toggle('hidden',!plan||!plan.candidates?.length);
+    $('#cleanup-caption').textContent=plan?`${plan.candidates.length} 个候选 · ${bytes(plan.candidates.reduce((sum,item)=>sum+item.bytes,0))} · 计划 ${plan.plan_id}`:'尚未生成计划';
+    $('#cleanup-empty').classList.toggle('hidden',Boolean(plan?.candidates?.length));
+    $('#cleanup-table').innerHTML=(plan?.candidates||[]).map(item=>`<tr><td class="primary-cell">${esc(item.path)}</td><td>${bytes(item.bytes)}</td><td class="secondary-cell">${esc(item.sha256)}</td><td>${esc(item.canonical_asset_ids.join(', '))}</td></tr>`).join('');
+  }
   async function refreshAll() {
     if (state.busy) return; state.busy = true;
     try {
       const [nodes,jobs,assets] = await Promise.all([api('/api/cluster'),api('/api/jobs?limit=100'),api('/api/assets?limit=100')]);
       state.nodes=nodes;state.jobs=jobs;state.assets=assets;
-      renderCluster();renderJobs();renderAssets();renderMetrics();
+      renderCluster();renderJobs();renderAssets();renderMetrics();renderStorage();
       $('#last-updated').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
     } catch (error) { toast(error.message,true); if (error.message.includes('401')) disconnect(); }
     finally { state.busy=false; }
   }
   function disconnect() { sessionStorage.removeItem('multiserver.read');sessionStorage.removeItem('multiserver.write');$('#app').classList.add('hidden');$('#login').classList.remove('hidden'); }
-  function showPage(page) { state.page=page;document.querySelectorAll('.page').forEach(el=>el.classList.toggle('hidden',el.id!==`page-${page}`));document.querySelectorAll('.nav-item').forEach(el=>el.classList.toggle('active',el.dataset.page===page));$('#page-crumb').textContent={overview:'总览',cluster:'计算节点',jobs:'实验任务',assets:'研究资产'}[page];history.replaceState(null,'','#'+page); }
+  function showPage(page) { state.page=page;document.querySelectorAll('.page').forEach(el=>el.classList.toggle('hidden',el.id!==`page-${page}`));document.querySelectorAll('.nav-item').forEach(el=>el.classList.toggle('active',el.dataset.page===page));$('#page-crumb').textContent={overview:'总览',cluster:'计算节点',jobs:'实验任务',assets:'研究资产',storage:'存储与清理'}[page];history.replaceState(null,'','#'+page); }
   function openDetails(title,body,eyebrow='DETAILS') { $('#detail-title').textContent=title;$('#detail-eyebrow').textContent=eyebrow;$('#detail-body').textContent=typeof body==='string'?body:JSON.stringify(body,null,2);$('#detail-dialog').showModal(); }
   $('#login-form').addEventListener('submit',async event=>{event.preventDefault();sessionStorage.setItem('multiserver.read',$('#read-token').value);sessionStorage.setItem('multiserver.write',$('#write-token').value);try{await api('/api/cluster');$('#login').classList.add('hidden');$('#app').classList.remove('hidden');await refreshAll();}catch(error){toast(error.message,true);}});
   if(readToken){$('#read-token').value=readToken;$('#write-token').value=writeToken;$('#login-form').requestSubmit();}
@@ -100,9 +116,11 @@
   $('#assets-table').addEventListener('click',async event=>{const button=event.target.closest('[data-asset]');if(!button)return;try{const pinned=button.dataset.pinned!=='true';await api(`/api/assets/${encodeURIComponent(button.dataset.asset)}/pin?pinned=${pinned}`,{method:'POST'},true);await refreshAll();toast(pinned?'资产已固定':'已取消固定');}catch(error){toast(error.message,true);}});
   $('#asset-search').addEventListener('input',renderAssets);$('#asset-type').addEventListener('change',renderAssets);$('#pinned-only').addEventListener('change',renderAssets);
   $('#run-next').addEventListener('click',async()=>{try{const result=await api('/api/jobs/run-next',{method:'POST'},true);toast(result.status==='no_feasible_job'?'没有可运行的任务':`任务已在节点 ${result.assigned_node} 启动`);await refreshAll();}catch(error){toast(error.message,true);}});
+  $('#preview-cleanup').addEventListener('click',async()=>{try{state.cleanupPlan=await api('/api/storage/cleanup/preview',{method:'POST'},true);renderCleanupPlan();toast(`已生成计划，${state.cleanupPlan.candidates.length} 个候选文件`);}catch(error){toast(error.message,true);}});
+  $('#apply-cleanup').addEventListener('click',async()=>{const plan=state.cleanupPlan;if(!plan)return;const confirmation=prompt(`此操作仅影响当前精确计划。输入 DELETE ${plan.plan_id} 确认`);if(confirmation===null)return;try{state.cleanupPlan=await api('/api/storage/cleanup/apply',{method:'POST',body:JSON.stringify({plan_id:plan.plan_id,confirmation})},true);renderCleanupPlan();toast(`清理状态：${state.cleanupPlan.status}`);await refreshAll();}catch(error){toast(error.message,true);}});
   $('#job-form').addEventListener('submit',async event=>{event.preventDefault();const form=new FormData(event.currentTarget);let command;try{command=JSON.parse(form.get('command'));if(!Array.isArray(command)||!command.every(x=>typeof x==='string'))throw new Error('命令必须是字符串数组');}catch(error){$('#form-error').textContent=error.message;return;}const resources={gpu_count:Number(form.get('gpu_count')),cpu_count:Number(form.get('cpu_count')),ram_mib:Number(form.get('ram_mib'))};if(form.get('gpu_type'))resources.gpu_type=form.get('gpu_type');const body={name:form.get('name'),working_directory:form.get('working_directory'),command,resources,project:form.get('project')||null};try{await api('/api/jobs',{method:'POST',body:JSON.stringify(body)},true);$('#job-dialog').close();event.currentTarget.reset();toast('任务已加入队列');showPage('jobs');await refreshAll();}catch(error){$('#form-error').textContent=error.message;}});
   $('#close-detail').addEventListener('click',()=>$('#detail-dialog').close());
-  window.addEventListener('hashchange',()=>{const page=location.hash.slice(1);if(['overview','cluster','jobs','assets'].includes(page))showPage(page);});
-  if(location.hash) {const page=location.hash.slice(1);if(['overview','cluster','jobs','assets'].includes(page))showPage(page);}
+  window.addEventListener('hashchange',()=>{const page=location.hash.slice(1);if(['overview','cluster','jobs','assets','storage'].includes(page))showPage(page);});
+  if(location.hash) {const page=location.hash.slice(1);if(['overview','cluster','jobs','assets','storage'].includes(page))showPage(page);}
   setInterval(()=>{if(!$('#app').classList.contains('hidden'))refreshAll();},15000);
 })();

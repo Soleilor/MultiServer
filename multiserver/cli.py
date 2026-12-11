@@ -22,6 +22,7 @@ from .endpoint import digest, dispatch, resolve_file
 from .assets import AssetRegistry
 from .jobs import JobQueue
 from .experiments import compare_experiments
+from .lifecycle import CleanupManager
 
 
 ENDPOINT_SOURCE = Path(__file__).with_name("endpoint.py")
@@ -348,6 +349,12 @@ def parser():
     experiment_commands = experiments.add_subparsers(dest="experiments_command", required=True)
     compare = experiment_commands.add_parser("compare", help="compare configs and registered metrics")
     compare.add_argument("experiment_ids", nargs="+", metavar="EXPERIMENT_ID")
+    storage = commands.add_parser("storage", help="audit and manage configured local caches")
+    storage_commands = storage.add_subparsers(dest="storage_command", required=True)
+    cleanup = storage_commands.add_parser("cleanup", help="preview or apply an exact cache cleanup manifest")
+    cleanup_mode = cleanup.add_mutually_exclusive_group(required=True)
+    cleanup_mode.add_argument("--dry-run", action="store_true")
+    cleanup_mode.add_argument("--apply", metavar="PLAN_ID")
     commands.add_parser("audit", help="list disk and inode capacity at configured paths")
     asset = commands.add_parser("fetch", help="download and verify a registered asset")
     asset.add_argument("asset_id")
@@ -369,7 +376,19 @@ def main():
         database = config.get("task_database", str(Path.home() / ".local" / "share" / "multiserver" / "jobs.sqlite3"))
         queue = JobQueue(database)
         registry = AssetRegistry(database)
-        if args.command == "experiments":
+        if args.command == "storage":
+            if not config.get("managed_cache_roots"):
+                raise ValueError("Configure managed_cache_roots before running cleanup")
+            cleaner = CleanupManager(
+                database, config["managed_cache_roots"],
+                config.get("cleanup_retention_days", 30), config.get("cleanup_plan_dir"),
+            )
+            if args.dry_run:
+                result = cleaner.preview()
+            else:
+                confirmation = input("Type DELETE {} to apply this exact manifest: ".format(args.apply))
+                result = cleaner.apply(args.apply, confirmation)
+        elif args.command == "experiments":
             result = compare_experiments(args.experiment_ids, config, queue, registry)
         elif args.command == "assets":
             if args.assets_command == "register":

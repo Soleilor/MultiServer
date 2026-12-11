@@ -9,6 +9,7 @@ from .assets import AssetRegistry
 from .cli import cluster_status, publish, refresh_job, run_next_job
 from .jobs import JobQueue
 from .experiments import compare_experiments
+from .lifecycle import CleanupManager
 
 
 TOOLS = [
@@ -21,7 +22,8 @@ TOOLS = [
     {"name":"get_experiment_logs","description":"Read the most recent output from a remote experiment log.","inputSchema":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"compare_experiments","description":"Compare recorded configurations and registered outputs for experiment IDs.","inputSchema":{"type":"object","properties":{"experiment_ids":{"type":"array","items":{"type":"string"},"minItems":2}},"required":["experiment_ids"],"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"archive_experiment","description":"Publish an explicit output allowlist and register verified artifacts.","inputSchema":{"type":"object","properties":{"run_id":{"type":"string"},"source":{"type":"string"},"outputs":{"type":"array","items":{"type":"string"},"minItems":1},"metadata":{"type":"object"}},"required":["run_id","source","outputs"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
-    {"name":"preview_cleanup","description":"Preview unpinned assets with unknown backup status. This tool does not delete files.","inputSchema":{"type":"object","properties":{"project_id":{"type":"string"}},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
+    {"name":"preview_cleanup","description":"Build and persist an exact cleanup manifest for configured cache roots. This tool does not delete files.","inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
+    {"name":"apply_cleanup","description":"Apply a previously previewed exact cleanup manifest after exact plan-ID confirmation.","inputSchema":{"type":"object","properties":{"plan_id":{"type":"string"},"confirmation":{"type":"string"}},"required":["plan_id","confirmation"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":True}},
     {"name":"run_next_experiment","description":"Schedule and start one feasible queued experiment on a registered worker.","inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
     {"name":"cancel_experiment","description":"Explicitly cancel a queued or running experiment.","inputSchema":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":True}},
 ]
@@ -36,6 +38,11 @@ class Gateway:
         database = self.config.get("task_database", str(Path.home() / ".local/share/multiserver/jobs.sqlite3"))
         self.jobs = JobQueue(database)
         self.assets = AssetRegistry(database)
+        roots = self.config.get("managed_cache_roots", [])
+        self.cleanup = CleanupManager(
+            database, roots, self.config.get("cleanup_retention_days", 30),
+            self.config.get("cleanup_plan_dir"),
+        ) if roots else None
 
     def call(self, name, arguments):
         if name == "get_cluster_status":
@@ -80,12 +87,13 @@ class Gateway:
                 Path.home() / ".cache/multiserver/locks",
             )
         if name == "preview_cleanup":
-            assets = self.assets.search(project_id=arguments.get("project_id"), limit=1000)
-            return {
-                "deletion_candidates": [],
-                "review_required": [asset for asset in assets if not asset["pinned"] and asset["backup_status"] != "verified"],
-                "reason": "No retention deadline or dependency graph is configured. No files are deleted by this preview.",
-            }
+            if self.cleanup is None:
+                raise ValueError("Configure managed_cache_roots before previewing cache cleanup")
+            return self.cleanup.preview()
+        if name == "apply_cleanup":
+            if self.cleanup is None:
+                raise ValueError("Configure managed_cache_roots before applying cache cleanup")
+            return self.cleanup.apply(arguments["plan_id"], arguments["confirmation"])
         if name == "run_next_experiment":
             return run_next_job(self.config, self.jobs)
         if name == "cancel_experiment":
