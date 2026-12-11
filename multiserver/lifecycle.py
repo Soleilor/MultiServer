@@ -90,20 +90,16 @@ class CleanupManager:
 
     def preview(self):
         assets, active_paths, protected_hashes = self._database_references()
-        verified_assets = {}
+        eligible_assets = {}
         for asset in assets:
             if asset["verification_status"] != "verified" or asset["pinned"]:
                 continue
             if asset["retention_class"] in ("critical", "publication") and asset["backup_status"] != "verified":
                 continue
-            path = Path(asset["canonical_path"])
-            if not path.is_file() or path.is_symlink():
-                continue
-            try:
-                if path.stat().st_size == asset["size_bytes"] and self._sha256(path) == asset["sha256"]:
-                    verified_assets.setdefault(asset["sha256"], []).append(asset)
-            except OSError:
-                continue
+            key = (asset["size_bytes"], asset["sha256"])
+            eligible_assets.setdefault(key, []).append(asset)
+        eligible_sizes = {size for size, _ in eligible_assets}
+        verified_assets = {}
 
         cutoff = time.time() - self.retention_days * 86400
         candidates, skipped = [], []
@@ -124,14 +120,17 @@ class CleanupManager:
                         if self._is_referenced(path, active_paths):
                             skipped.append({"path": str(path), "reason": "referenced by queued or running job"})
                             continue
-                        if stat.st_size == 0:
+                        if stat.st_size == 0 or stat.st_size not in eligible_sizes:
                             skipped.append({"path": str(path), "reason": "no verified canonical asset found"})
                             continue
                         checksum = self._sha256(path)
                         if checksum in protected_hashes:
                             skipped.append({"path": str(path), "reason": "pinned or actively referenced asset"})
                             continue
-                        replicas = verified_assets.get(checksum, [])
+                        key = (stat.st_size, checksum)
+                        if key not in verified_assets:
+                            verified_assets[key] = self._verify_replicas(eligible_assets.get(key, []))
+                        replicas = verified_assets[key]
                         if not replicas:
                             skipped.append({"path": str(path), "reason": "no verified canonical asset found"})
                             continue
@@ -162,6 +161,19 @@ class CleanupManager:
         self.plan_dir.mkdir(parents=True, exist_ok=True)
         self._write_plan(plan)
         return plan
+
+    def _verify_replicas(self, assets):
+        verified = []
+        for asset in assets:
+            path = Path(asset["canonical_path"])
+            try:
+                if (path.is_file() and not path.is_symlink()
+                        and path.stat().st_size == asset["size_bytes"]
+                        and self._sha256(path) == asset["sha256"]):
+                    verified.append(asset)
+            except OSError:
+                continue
+        return verified
 
     def _write_plan(self, plan):
         path = self.plan_dir / (plan["plan_id"] + ".json")

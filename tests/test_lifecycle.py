@@ -45,6 +45,18 @@ class CleanupManagerTests(unittest.TestCase):
         self.assertEqual([item["path"] for item in plan["candidates"]], [str(self.cache_file)])
         self.assertEqual(plan["status"], "preview")
 
+    def test_preview_does_not_hash_archive_when_no_cache_file_is_eligible(self):
+        os.utime(self.cache_file, None)
+        with patch.object(self.manager, "_sha256", wraps=self.manager._sha256) as sha:
+            self.assertEqual(self.manager.preview()["candidates"], [])
+        sha.assert_not_called()
+
+    def test_preview_still_verifies_a_matching_archive_file(self):
+        self.canonical.write_bytes(b"x" * self.cache_file.stat().st_size)
+        plan = self.manager.preview()
+        self.assertEqual(plan["candidates"], [])
+        self.assertEqual(plan["skipped"][0]["reason"], "no verified canonical asset found")
+
     def test_active_job_reference_protects_cache_file(self):
         self.jobs.submit({"name": "active-reference", "inputs": [str(self.cache_file)]})
         plan = self.manager.preview()
