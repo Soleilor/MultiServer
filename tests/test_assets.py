@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import tempfile
 import unittest
@@ -50,6 +51,27 @@ class AssetRegistryTests(unittest.TestCase):
         self.assertEqual(Path(result["path"]).read_bytes(), b"weights")
         self.assertFalse(result["cached"])
         self.assertTrue(fetch(config, asset["asset_id"], cache, registry=self.registry)["cached"])
+
+    def test_worker_fetches_centrally_registered_asset_without_local_record(self):
+        root = Path(self.temp.name) / "archive"
+        root.mkdir()
+        model = root / "model.pt"
+        model.write_bytes(b"weights")
+        record = dict(self.record(str(model)), asset_id="shared-model", verification_status="verified")
+        config = {"storage": {"root": str(root)}, "asset_registry_url": "http://lab-control:8766/"}
+        cache = Path(self.temp.name) / "cache"
+        with patch("multiserver.cli.urlopen", return_value=io.BytesIO(json.dumps(record).encode())) as request:
+            result = fetch(config, "shared-model", cache, registry=self.registry)
+        request.assert_called_once_with("http://lab-control:8766/api/assets/shared-model", timeout=8)
+        self.assertEqual(Path(result["path"]).read_bytes(), b"weights")
+
+    def test_remote_registry_cannot_select_a_path_outside_archive(self):
+        root = Path(self.temp.name) / "archive"
+        record = dict(self.record(str(root.parent / "outside.pt")), asset_id="outside", verification_status="verified")
+        config = {"storage": {"root": str(root)}, "asset_registry_url": "http://lab-control:8766"}
+        with patch("multiserver.cli.urlopen", return_value=io.BytesIO(json.dumps(record).encode())):
+            with self.assertRaisesRegex(ValueError, "outside the storage root"):
+                fetch(config, "outside", root.parent / "cache")
 
     def test_same_path_and_checksum_is_idempotent(self):
         first = self.registry.register(self.record())

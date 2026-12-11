@@ -16,6 +16,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 import getpass
 import yaml
@@ -352,14 +355,42 @@ def archive_job_outputs(config, queue, job, password=None, claimed=False):
     return queue.set_artifact_archive(job["job_id"], "uploaded", run_id=run_id)
 
 
+def lookup_remote_asset(registry_url, asset_id):
+    base = urlsplit(registry_url)
+    if base.scheme not in ("http", "https") or not base.hostname or (
+        base.username is not None or base.password is not None or base.query or base.fragment
+    ):
+        raise ValueError("asset_registry_url must be an HTTP(S) service URL without credentials")
+    url = registry_url.rstrip("/") + "/api/assets/" + identifier(asset_id)
+    try:
+        with urlopen(url, timeout=8) as response:
+            payload = response.read(65537)
+    except HTTPError as exc:
+        if exc.code == 404:
+            raise ValueError(f"Unknown asset ID: {asset_id}") from exc
+        raise
+    if len(payload) > 65536:
+        raise ValueError("Asset registry response is too large")
+    record = json.loads(payload)
+    if not isinstance(record, dict) or record.get("asset_id") != asset_id or any(
+        not isinstance(record.get(key), str) for key in ("canonical_path", "sha256", "verification_status")
+    ):
+        raise ValueError(f"Invalid asset registry record: {asset_id}")
+    return record
+
+
 def fetch(config, asset_id, cache, password=None, registry=None):
     asset_id = identifier(asset_id)
     asset = config.get("assets", {}).get(asset_id)
     registered = asset is None
     if registered:
-        if registry is None:
+        registry_url = config.get("asset_registry_url")
+        if registry_url:
+            record = lookup_remote_asset(registry_url, asset_id)
+        elif registry is not None:
+            record = registry.get(asset_id)
+        else:
             raise ValueError(f"Unknown asset ID: {asset_id}")
-        record = registry.get(asset_id)
         if record["verification_status"] != "verified":
             raise ValueError(f"Asset has not been verified: {asset_id}")
         canonical = absolute_path(record["canonical_path"])

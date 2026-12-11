@@ -45,6 +45,8 @@ CFG="$HOME/.config/multiserver/cluster.json"
 
 常驻某个 Worker 的数据可在私有集群配置中登记，例如 `"input_locations": {"raw-data-v1": "worker-a"}`。任务在 `inputs` 声明该 ID 后，只会在数据所在节点符合资源条件时分配。任务命令使用该节点上的数据路径。多个常驻输入必须能在同一个节点读取。
 
+在 Worker 的私有配置中设置 `"asset_registry_url": "http://lab-control:8766"` 后，`multiserver fetch ASSET_ID` 可查询控制端资产库，再通过 `storage.ssh_host` 和 `storage.root` 读取归档。已配置的静态资产 ID 仍优先匹配。已登记资产必须通过校验并位于归档根目录内。首次下载会校验 SHA-256，后续取用复用已校验的本地缓存。
+
 ## 持久化任务队列
 
 任务以 SQLite 存储在控制端 `~/.local/share/multiserver/jobs.sqlite3`，也可在配置中指定 `task_database`。提交 YAML 文件，至少包含 `name`。可选字段包含 `command`、`project`、`git_revision`、`seed`、`inputs`、`outputs`、`depends_on` 和 `resources`。资源字段包括 `gpu_type`、`gpu_count`、`min_gpu_memory_mib`、`cpu_count`、`ram_mib`、`scratch_gib` 和 `node_restrictions`。
