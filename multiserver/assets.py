@@ -135,3 +135,13 @@ class AssetRegistry:
             if cursor.rowcount != 1:
                 raise ValueError("Unknown asset ID: " + asset_id)
         return self.get(asset_id)
+
+    def set_backup_status(self, asset_id, status):
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE assets SET backup_status=? WHERE asset_id=?",
+                (status, asset_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("Unknown asset ID: " + asset_id)
+        return self.get(asset_id)

@@ -364,10 +364,31 @@ def publish(config, run_id, source, spec, lock_dir, password=None):
     registry = AssetRegistry(database)
     metadata = spec.get("metadata", {})
     registered = []
+    backup_results = []
     for entry in manifest["files"]:
         suffix = Path(entry["path"]).suffix.lower()
         asset_type = "checkpoint" if suffix in (".pt", ".pth", ".ckpt", ".safetensors") else "artifact"
-        registered.append(registry.register({
+        retention_class = metadata.get("retention_class", "standard")
+        backup_status = "not_configured" if config.get("backup") else "not_required"
+        backup = config.get("backup")
+        backup_types = set((backup or {}).get("asset_types", ["checkpoint"]))
+        should_backup = bool(backup) and (
+            asset_type in backup_types or retention_class in (backup or {}).get(
+                "retention_classes", ["critical", "publication"]
+            )
+        )
+        if should_backup:
+            try:
+                backup_result = backup_asset(config, entry, run_id, password=password)
+                backup_status = "verified"
+                backup_results.append(backup_result)
+            except Exception as exc:
+                backup_status = "failed"
+                backup_results.append({
+                    "path": str(Path(root) / "runs" / run_id / entry["path"]),
+                    "status": "failed", "error": str(exc),
+                })
+        asset = registry.register({
             "asset_type": asset_type,
             "project_id": metadata.get("project_id"),
             "experiment_id": run_id,
@@ -378,11 +399,70 @@ def publish(config, run_id, source, spec, lock_dir, password=None):
             "original_path": str(source / entry["path"]),
             "canonical_path": str(Path(root) / "runs" / run_id / entry["path"]),
             "dependencies": metadata.get("input_assets", []),
-            "retention_class": metadata.get("retention_class", "standard"),
-            "backup_status": metadata.get("backup_status", "unknown"),
+            "retention_class": retention_class,
+            "backup_status": backup_status,
             "verification_status": "verified",
-        }))
-    return {"run_id": run_id, "path": destination, "existing": False, "assets": registered}
+        })
+        if asset["backup_status"] != backup_status:
+            asset = registry.set_backup_status(asset["asset_id"], backup_status)
+        registered.append(asset)
+    return {
+        "run_id": run_id, "path": destination, "existing": False,
+        "assets": registered, "backups": backup_results,
+    }
+
+
+def backup_asset(config, entry, run_id, password=None):
+    backup = config["backup"]
+    backup_host = backup.get("ssh_host")
+    backup_root = str(absolute_path(backup["root"]))
+    free = call_endpoint(
+        backup_host, "inventory", password=password,
+        roots=[backup_root], usage_paths=[]
+    )[0]["available_bytes"]
+    minimum_free = int(backup.get("minimum_free_bytes", 100 * 1024 ** 3))
+    if free - entry["bytes"] < minimum_free:
+        raise ValueError("Independent backup would reduce free space below the configured reserve")
+    relative = "runs/{}/{}".format(run_id, entry["path"])
+    paths = call_endpoint(
+        backup_host, "prepare_backup_path", password=password,
+        root=backup_root, relative_path=relative,
+    )
+    try:
+        existing = call_endpoint(
+            backup_host, "inspect_backup_file", password=password,
+            root=backup_root, relative_path=relative,
+        )
+    except (ValueError, subprocess.SubprocessError, RuntimeError):
+        existing = None
+    if existing:
+        if existing["size_bytes"] != entry["bytes"] or existing["sha256"] != entry["sha256"]:
+            raise ValueError("Independent backup path already contains different content")
+        return {"path": paths["path"], "status": "verified", "already_present": True}
+
+    primary_source = Path(config["storage"]["root"]) / "runs" / run_id / entry["path"]
+    primary_host = config["storage"].get("ssh_host")
+    if primary_host:
+        with tempfile.TemporaryDirectory(prefix="multiserver-backup-stage-") as directory:
+            staged = Path(directory) / Path(entry["path"]).name
+            transfer(primary_source, staged, host=primary_host, password=password)
+            if staged.stat().st_size != entry["bytes"] or digest(staged) != entry["sha256"]:
+                raise ValueError("Primary artifact checksum failed before independent backup")
+            transfer(
+                staged, Path(paths["partial_path"]), host=backup_host,
+                upload=True, resume=True, password=password,
+            )
+    else:
+        transfer(
+            primary_source, Path(paths["partial_path"]), host=backup_host,
+            upload=True, resume=True, password=password,
+        )
+    result = call_endpoint(
+        backup_host, "commit_backup_file", password=password,
+        root=backup_root, relative_path=relative,
+        size_bytes=entry["bytes"], sha256=entry["sha256"],
+    )
+    return {"path": result["path"], "status": "verified", "already_present": result["already_present"]}
 
 
 def parser():

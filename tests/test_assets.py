@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from multiserver.assets import AssetRegistry
 from multiserver.cli import publish
@@ -63,6 +64,25 @@ class AssetRegistryTests(unittest.TestCase):
         self.assertEqual(result["assets"][0]["verification_status"], "verified")
         registry = AssetRegistry(config["task_database"])
         self.assertEqual(registry.search(project_id="frb")[0]["asset_type"], "checkpoint")
+
+    def test_publish_marks_independent_checkpoint_backup_only_after_verification(self):
+        root = Path(self.temp.name)
+        source = root / "run"
+        source.mkdir()
+        (source / "best.pt").write_bytes(b"weights")
+        config = {
+            "storage": {"root": str(root / "archive")},
+            "backup": {"ssh_host": "backup", "root": "/backup"},
+            "task_database": str(root / "registry.sqlite3"),
+        }
+        with patch("multiserver.cli.backup_asset", return_value={"status": "verified", "path": "/backup/model.pt"}) as backup:
+            result = publish(
+                config, "run-2", source,
+                {"metadata": {"project_id": "frb"}, "outputs": ["best.pt"]},
+                root / "locks",
+            )
+        self.assertEqual(result["assets"][0]["backup_status"], "verified")
+        backup.assert_called_once()
 
 
 if __name__ == "__main__":
