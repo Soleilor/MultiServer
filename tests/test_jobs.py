@@ -13,6 +13,31 @@ class JobQueueTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_reserved_gpu_indices_are_visible_until_job_finishes(self):
+        cluster = {
+            "node-a": {
+                "status": "online", "cpu_count": 8,
+                "memory": {"MemAvailable": 8 * 1024 ** 3},
+                "disks": [{"available_bytes": 20 * 1024 ** 3}],
+                "gpus": [{
+                    "index": 2, "uuid": "gpu-2", "name": "RTX 3090",
+                    "memory_total_mib": 24576, "memory_used_mib": 0,
+                }],
+                "gpu_processes": [],
+            }
+        }
+        job = self.queue.submit({
+            "name": "reserve-one-gpu", "resources": {"gpu_count": 1},
+        })
+
+        reserved = self.queue.reserve_next(cluster)
+        self.assertEqual(reserved["reserved_gpu_indices"], [2])
+        self.assertEqual(self.queue.reservations_by_node(), {"node-a": [2]})
+
+        self.queue.start(job["job_id"], "node-a", 123, "/tmp/state", "/tmp/log")
+        self.queue.finish(job["job_id"], "succeeded")
+        self.assertEqual(self.queue.reservations_by_node(), {})
+
     def test_submit_persists_spec_and_state(self):
         job = self.queue.submit({"name": "pilot", "resources": {"gpu_count": 2}})
         self.assertEqual(job["state"], "queued")
@@ -108,6 +133,16 @@ class JobQueueTests(unittest.TestCase):
         child = self.queue.submit({"name": "child", "depends_on": [prerequisite["job_id"]]})
         self.assertEqual(child["dependency_status"], "waiting")
         self.assertEqual(child["dependency_states"][0]["job_id"], prerequisite["job_id"])
+
+    def test_local_input_cannot_be_scheduled_on_another_node(self):
+        cluster = {"node-a": {"status": "online"}, "node-b": {"status": "offline"}}
+        locations = {"raw-dataset": "node-b"}
+        job = self.queue.submit({"name": "local-data", "inputs": ["raw-dataset"]})
+        self.assertIsNone(self.queue.reserve_next(cluster, locations))
+        cluster["node-b"]["status"] = "online"
+        result = self.queue.reserve_next(cluster, locations)
+        self.assertEqual(result["job_id"], job["job_id"])
+        self.assertEqual(result["assigned_node"], "node-b")
 
     def test_reservation_excludes_external_and_already_reserved_gpus(self):
         cluster = {

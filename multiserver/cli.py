@@ -170,7 +170,9 @@ def node_for_job(config, job):
 
 
 def run_next_job(config, queue, password=None):
-    job = queue.reserve_next(cluster_status(config, password=password))
+    job = queue.reserve_next(
+        cluster_status(config, password=password), config.get("input_locations"),
+    )
     if job is None:
         return {"status": "no_feasible_job"}
     spec = job["spec"]
@@ -727,7 +729,7 @@ def main():
                 result = run_next_job(config, queue, password=password)
             else:
                 cluster = cluster_status(config, password=password)
-                result = queue.reserve_next(cluster)
+                result = queue.reserve_next(cluster, config.get("input_locations"))
         elif args.command == "cluster":
             result = cluster_status(config, password=password)
         elif args.command == "audit":

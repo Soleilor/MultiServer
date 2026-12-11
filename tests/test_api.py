@@ -3,6 +3,7 @@ import hashlib
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -32,6 +33,27 @@ class ApiTests(unittest.TestCase):
         response = self.client.get("/api/cluster")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {})
+
+    def test_cluster_response_includes_reserved_gpu_indices(self):
+        self.queue.submit({
+            "name": "reserve-one-gpu", "resources": {"gpu_count": 1},
+        })
+        cluster = {
+            "node-a": {
+                "status": "online", "cpu_count": 8,
+                "memory": {"MemAvailable": 8 * 1024 ** 3},
+                "disks": [{"available_bytes": 20 * 1024 ** 3}],
+                "gpus": [{
+                    "index": 2, "uuid": "gpu-2", "name": "RTX 3090",
+                    "memory_total_mib": 24576, "memory_used_mib": 0,
+                }],
+                "gpu_processes": [],
+            }
+        }
+        self.queue.reserve_next(cluster)
+        with patch("multiserver.api.cluster_status", return_value=cluster):
+            response = self.client.get("/api/cluster")
+        self.assertEqual(response.json()["node-a"]["reserved_gpu_indices"], [2])
 
     def test_job_submission_and_listing_need_no_login(self):
         submission = {

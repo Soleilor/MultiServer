@@ -4,7 +4,7 @@
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   const bytes = (value) => {
     if (value == null) return '—';
-    const units = ['B', 'GB', 'TB']; let amount = Number(value), unit = 0;
+    const units = ['B', 'KB', 'MB', 'GB', 'TB']; let amount = Number(value), unit = 0;
     while (amount >= 1000 && unit < units.length - 1) { amount /= 1000; unit++; }
     return amount.toFixed(unit ? 1 : 0) + ' ' + units[unit];
   };
@@ -25,11 +25,33 @@
     const total = memory?.MemTotal || 0, available = memory?.MemAvailable || 0;
     return total ? Math.max(0, Math.min(100, Math.round((total - available) / total * 100))) : 0;
   }
+  const GPU_IDLE_MEMORY_MIB = 16;
+  function gpuIsBusy(node, gpu) {
+    const reserved = (node.reserved_gpu_indices || []).includes(Number(gpu.index));
+    const hasProcess = (node.gpu_processes || []).some(process => process.gpu_uuid === gpu.uuid);
+    const memoryUsed = Number(gpu.memory_used_mib);
+    const utilization = Number(gpu.utilization_percent);
+    if (gpu.memory_used_mib == null || gpu.utilization_percent == null ||
+        !Number.isFinite(memoryUsed) || !Number.isFinite(utilization)) return true;
+    return reserved || hasProcess || memoryUsed > GPU_IDLE_MEMORY_MIB || utilization >= 5;
+  }
+  function gpuProcessLabel(node, gpu) {
+    const processes = (node.gpu_processes || []).filter(process => process.gpu_uuid === gpu.uuid);
+    if (processes.length) {
+      return processes.map(process => {
+        const name = String(process.process_name || 'process').split('/').pop();
+        return `${name} · PID ${process.pid}`;
+      }).join(', ');
+    }
+    if ((node.reserved_gpu_indices || []).includes(Number(gpu.index))) return 'ResearchHub 任务预留';
+    if (gpuIsBusy(node, gpu)) return '检测到外部占用';
+    return '空闲';
+  }
   function nodeCard(id, node) {
-    const gpus = node.gpus || [], used = gpus.filter(g => g.memory_used_mib > 0).length;
+    const gpus = node.gpus || [], used = gpus.filter(g => gpuIsBusy(node, g)).length;
     const mem = memoryPercent(node.memory);
     const disks = node.disks || [];
-    return `<article class="cluster-card"><div class="cluster-card-head"><div><h2>服务器 ${esc(id)}</h2><div class="cluster-host">${esc(node.hostname || '连接失败')}</div></div>${pill(node.status)}</div><div class="cluster-summary"><div class="mini-stat"><span>CPU / 负载</span><strong>${esc(node.cpu_count ?? '—')} / ${esc(node.load_average?.[0]?.toFixed?.(1) ?? '—')}</strong></div><div class="mini-stat"><span>内存已用</span><strong>${mem}%</strong><div class="progress"><i style="width:${mem}%"></i></div></div><div class="mini-stat"><span>GPU</span><strong>${gpus.length} 张 / ${used} 忙</strong></div></div><div class="gpu-list">${gpus.length ? gpus.map(g => `<div class="gpu-row"><span class="gpu-index">${esc(g.index)}</span><div><div class="gpu-name">${esc(g.name)} <span class="muted">${esc(g.utilization_percent ?? 0)}%</span></div><div class="progress"><i style="width:${Math.max(0,Math.min(100,Number(g.utilization_percent)||0))}%"></i></div></div><span class="gpu-memory">${esc(g.memory_used_mib ?? '—')}/${esc(g.memory_total_mib ?? '—')} MiB</span></div>`).join('') : '<div class="muted">没有 GPU 数据</div>'}</div><div class="disk-list">${disks.map(d => {const pct=d.capacity_bytes?Math.round((1-d.available_bytes/d.capacity_bytes)*100):0;return `<div class="disk-row"><span>${esc(d.path)}</span><div class="progress"><i style="width:${pct}%;background:${pct>95?'#c95e52':''}"></i></div><span>${bytes(d.available_bytes)} 可用</span></div>`}).join('')}</div></article>`;
+    return `<article class="cluster-card"><div class="cluster-card-head"><div><h2>服务器 ${esc(id)}</h2><div class="cluster-host">${esc(node.hostname || '连接失败')}</div></div>${pill(node.status)}</div><div class="cluster-summary"><div class="mini-stat"><span>CPU / 负载</span><strong>${esc(node.cpu_count ?? '—')} / ${esc(node.load_average?.[0]?.toFixed?.(1) ?? '—')}</strong></div><div class="mini-stat"><span>内存已用</span><strong>${mem}%</strong><div class="progress"><i style="width:${mem}%"></i></div></div><div class="mini-stat"><span>GPU</span><strong>${gpus.length} 张 / ${used} 忙</strong></div></div><div class="gpu-list">${gpus.length ? gpus.map(g => `<div class="gpu-row"><span class="gpu-index">${esc(g.index)}</span><div><div class="gpu-name">${esc(g.name)} <span class="muted">${esc(g.utilization_percent ?? 0)}%</span></div><div class="progress"><i style="width:${Math.max(0,Math.min(100,Number(g.utilization_percent)||0))}%"></i></div><div class="gpu-process ${gpuIsBusy(node,g)?'busy':'idle'}">${esc(gpuProcessLabel(node,g))}</div></div><span class="gpu-memory">${esc(g.memory_used_mib ?? '—')}/${esc(g.memory_total_mib ?? '—')} MiB</span></div>`).join('') : '<div class="muted">没有 GPU 数据</div>'}</div><div class="disk-list">${disks.map(d => {const pct=d.capacity_bytes?Math.round((1-d.available_bytes/d.capacity_bytes)*100):0;return `<div class="disk-row"><span>${esc(d.path)}</span><div class="progress"><i style="width:${pct}%;background:${pct>95?'#c95e52':''}"></i></div><span>${bytes(d.available_bytes)} 可用</span></div>`}).join('')}</div></article>`;
   }
   function renderCluster() {
     const entries = Object.entries(state.nodes);
@@ -67,9 +89,10 @@
   function renderMetrics() {
     const nodes = Object.values(state.nodes), online = nodes.filter(n=>n.status==='online').length;
     const gpus = nodes.flatMap(n=>n.gpus||[]), jobs = state.jobs;
+    const availableGPUs = nodes.reduce((sum, node) => sum + (node.gpus || []).filter(gpu => !gpuIsBusy(node, gpu)).length, 0);
     const metrics = [
       ['服务器在线', `${online}/${nodes.length}`, '节点'],
-      ['GPU 资源', `${gpus.filter(g=>(Number(g.memory_used_mib)||0)===0).length}`, `可用 / 共 ${gpus.length} 张`],
+      ['GPU 资源', `${availableGPUs}`, `可用 / 共 ${gpus.length} 张`],
       ['运行任务', `${jobs.filter(j=>j.state==='running').length}`, `队列中 ${jobs.filter(j=>j.state==='queued').length} 项`],
       ['已登记资产', `${state.assets.length}`, `${state.assets.filter(a=>a.pinned).length} 项已固定`]
     ];

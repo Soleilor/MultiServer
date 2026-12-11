@@ -92,7 +92,11 @@ def create_app(config_path=None, queue=None):
 
     @app.get("/api/cluster")
     def get_cluster():
-        return cluster_status(config, password=ssh_password)
+        nodes = cluster_status(config, password=ssh_password)
+        reservations = job_queue.reservations_by_node()
+        for node_id, node in nodes.items():
+            node["reserved_gpu_indices"] = reservations.get(node_id, [])
+        return nodes
 
     @app.post("/api/storage/cleanup/preview")
     def preview_storage_cleanup():
@@ -190,7 +194,9 @@ def create_app(config_path=None, queue=None):
 
     @app.post("/api/jobs/schedule")
     def schedule_job():
-        return job_queue.reserve_next(cluster_status(config))
+        return job_queue.reserve_next(
+            cluster_status(config, password=ssh_password), config.get("input_locations"),
+        )
 
     @app.post("/api/jobs/run-next")
     def execute_next_job():

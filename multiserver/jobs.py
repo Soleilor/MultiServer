@@ -183,6 +183,17 @@ class JobQueue:
             return None
         return {"node_id": row["node_id"], "gpu_indices": json.loads(row["gpu_indices_json"])}
 
+    def reservations_by_node(self):
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT node_id,gpu_indices_json FROM reservations ORDER BY node_id"
+            ).fetchall()
+        reservations = {}
+        for row in rows:
+            indices = json.loads(row["gpu_indices_json"])
+            reservations.setdefault(row["node_id"], set()).update(indices)
+        return {node_id: sorted(indices) for node_id, indices in reservations.items()}
+
     def cancel(self, job_id):
         now = time.time()
         with self._connect() as connection:
@@ -298,7 +309,7 @@ class JobQueue:
             raise ValueError(f"Unknown job ID: {job_id}")
         return self._record(row)
 
-    def reserve_next(self, cluster):
+    def reserve_next(self, cluster, input_locations=None):
         """Atomically assign the oldest feasible queued job and reserve its GPUs."""
         now = time.time()
         with self._connect() as connection:
@@ -336,7 +347,7 @@ class JobQueue:
                     for dependency in dependencies
                 ):
                     continue
-                selected = _select_node(spec, cluster, occupied)
+                selected = _select_node(spec, cluster, occupied, input_locations)
                 if selected is None:
                     continue
                 node_id, gpu_indices, resource_request = selected
@@ -373,6 +384,9 @@ def _validate_spec(spec):
     for field in ("gpu_count", "min_gpu_memory_mib", "cpu_count", "ram_mib", "scratch_gib"):
         if field in resources and (not isinstance(resources[field], int) or resources[field] < 0):
             raise ValueError(f"resources.{field} must be a non-negative integer")
+    inputs = spec.get("inputs", [])
+    if not isinstance(inputs, list) or any(not isinstance(asset, str) or not asset for asset in inputs):
+        raise ValueError("inputs must be a list of asset IDs")
     outputs = spec.get("outputs", [])
     if not isinstance(outputs, list) or any(not isinstance(path, str) for path in outputs):
         raise ValueError("outputs must be a list of relative file paths")
@@ -389,16 +403,27 @@ def _validate_spec(spec):
         raise ValueError("depends_on must not contain duplicate job IDs")
     return spec
 
-def _select_node(spec, cluster, occupied=None):
+def _select_node(spec, cluster, occupied=None, input_locations=None):
     occupied = occupied or {}
     requirements = spec.get("resources", {})
     restrictions = set(requirements.get("node_restrictions", []))
+    input_locations = input_locations or {}
+    local_inputs = set()
+    if input_locations:
+        inputs = spec.get("inputs", [])
+        if not isinstance(inputs, list) or any(not isinstance(asset, str) for asset in inputs):
+            return None
+        local_inputs = {
+            input_locations[asset_id] for asset_id in inputs if asset_id in input_locations
+        }
     required_gpus = requirements.get("gpu_count", 0)
     min_memory = requirements.get("min_gpu_memory_mib", 0)
     for node_id, node in cluster.items():
         if node.get("status") != "online":
             continue
         if restrictions and node_id not in restrictions:
+            continue
+        if local_inputs and local_inputs != {node_id}:
             continue
         if requirements.get("gpu_type") and not any(
             requirements["gpu_type"].lower() in gpu["name"].lower()

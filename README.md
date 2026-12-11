@@ -43,6 +43,8 @@ CFG="$HOME/.config/multiserver/cluster.json"
 
 该命令报告在线状态、主机名、CPU 数量与负载、`/proc/meminfo` 内存数据、GPU 利用率与显存、GPU 计算进程和配置的磁盘容量。GPU 数据通过 `nvidia-smi` 读取。节点没有 NVIDIA GPU、未安装驱动或查询超时时，GPU 列表为空，其他遥测仍可返回。
 
+常驻某个 Worker 的数据可在私有集群配置中登记，例如 `"input_locations": {"raw-data-v1": "worker-a"}`。任务在 `inputs` 声明该 ID 后，只会在数据所在节点符合资源条件时分配。任务命令使用该节点上的数据路径。多个常驻输入必须能在同一个节点读取。
+
 ## 持久化任务队列
 
 任务以 SQLite 存储在控制端 `~/.local/share/multiserver/jobs.sqlite3`，也可在配置中指定 `task_database`。提交 YAML 文件，至少包含 `name`。可选字段包含 `command`、`project`、`git_revision`、`seed`、`inputs`、`outputs`、`depends_on` 和 `resources`。资源字段包括 `gpu_type`、`gpu_count`、`min_gpu_memory_mib`、`cpu_count`、`ram_mib`、`scratch_gib` 和 `node_restrictions`。
