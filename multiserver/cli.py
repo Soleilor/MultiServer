@@ -92,12 +92,12 @@ def transfer(source, target, *, host=None, upload=False, resume=False, password=
     if resume:
         command += ["--partial", "--checksum"]
     if host is not None:
-        command += ["--protect-args", "-e", "ssh -o ConnectTimeout=8"]
+        command += ["-e", "ssh -o ConnectTimeout=8"]
         alias = identifier(host)
         if upload:
-            target = f"{alias}:{target}"
+            target = f"{alias}:{shlex.quote(str(target))}"
         else:
-            source = f"{alias}:{source}"
+            source = f"{alias}:{shlex.quote(str(source))}"
     # Keep stdout available for the CLI's JSON result.
     args = [*command, "--", str(source), str(target)]
     if password is None:

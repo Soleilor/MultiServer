@@ -36,6 +36,7 @@ class ApiTests(unittest.TestCase):
     def test_health_is_public_but_cluster_requires_read_token(self):
         self.assertEqual(self.client.get("/api/health").status_code, 200)
         self.assertIn("科研计算总览", self.client.get("/").text)
+        self.assertIn("STORAGE LIFECYCLE", self.client.get("/").text)
         self.assertEqual(self.client.get("/dashboard/app.js").status_code, 200)
         self.assertEqual(self.client.get("/api/cluster").status_code, 401)
         response = self.client.get("/api/cluster", headers={"Authorization": "Bearer read-secret"})
