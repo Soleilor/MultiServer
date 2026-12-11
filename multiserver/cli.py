@@ -50,7 +50,7 @@ def absolute_path(value):
     return path
 
 
-def run_ssh(host, remote_command, password=None, input_data=None):
+def run_ssh(host, remote_command, password=None, input_data=None, timeout=25):
     alias = identifier(host)
     if password is None:
         command = [
@@ -59,7 +59,7 @@ def run_ssh(host, remote_command, password=None, input_data=None):
         ]
         return subprocess.run(
             command, check=True, text=True, capture_output=True, input=input_data,
-            timeout=25,
+            timeout=timeout,
         ).stdout
     sshpass = shutil.which("sshpass") or os.environ.get("MULTISERVER_SSHPASS_BIN")
     if not sshpass or not Path(sshpass).is_file():
@@ -74,7 +74,7 @@ def run_ssh(host, remote_command, password=None, input_data=None):
     process = subprocess.run(
         [sshpass, "-e", *command],
         check=False, text=True, capture_output=True, env=environment, input=input_data,
-        timeout=25,
+        timeout=timeout,
     )
     if process.returncode:
         raise RuntimeError(
@@ -172,6 +172,59 @@ def node_for_job(config, job):
     return node
 
 
+def prepare_worker_inputs(config, node, spec, password=None):
+    launcher = node.get("worker_fetch_launcher")
+    resident = config.get("input_locations", {})
+    assets = list(dict.fromkeys(asset for asset in spec.get("inputs", []) if asset not in resident))
+    if not launcher or not assets:
+        return {}
+
+    worker = """
+import json, os, subprocess, sys
+from pathlib import Path
+request = json.load(sys.stdin)
+launcher = Path(request['launcher']).expanduser()
+cache = Path(request['cache']).expanduser()
+env = dict(os.environ)
+if request['password'] is not None:
+    env['MULTISERVER_SSH_PASSWORD'] = request['password']
+paths = {}
+for asset in request['assets']:
+    result = subprocess.run([str(launcher), asset, '--cache', str(cache)],
+                            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, universal_newlines=True)
+    if result.returncode:
+        sys.exit('Could not fetch input asset ' + asset)
+    row = json.loads(result.stdout)
+    path = Path(row['path']).resolve(strict=True)
+    if row['asset_id'] != asset or cache.resolve() not in path.parents or not path.is_file():
+        sys.exit('Invalid cache path for input asset ' + asset)
+    paths[asset] = str(path)
+print(json.dumps(paths))
+"""
+    # Send the SSH credential only to the prefetch process, over SSH stdin.
+    # It must not end up in the job specification, launch payload, or job logs.
+    request = {
+        "launcher": launcher,
+        "cache": node.get("worker_asset_cache", "~/.cache/multiserver/assets"),
+        "assets": [identifier(asset) for asset in assets],
+        "password": password,
+    }
+    try:
+        output = run_ssh(
+            node["ssh_host"], shlex.join(["python3", "-c", worker]),
+            password=password, input_data=json.dumps(request), timeout=3600,
+        )
+        paths = json.loads(output)
+        if not isinstance(paths, dict) or set(paths) != set(assets) or not all(
+            isinstance(path, str) and Path(path).is_absolute() for path in paths.values()
+        ):
+            raise ValueError("Invalid response from the worker asset cache")
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        raise RuntimeError("Worker input prefetch failed for " + ", ".join(assets)) from None
+    return paths
+
+
 def run_next_job(config, queue, password=None):
     job = queue.reserve_next(
         cluster_status(config, password=password), config.get("input_locations"),
@@ -209,10 +262,14 @@ def run_next_job(config, queue, password=None):
     state_dir = node.get("worker_state_dir", "~/.local/state/multiserver/jobs")
     remote = None
     try:
+        paths = prepare_worker_inputs(config, node, spec, password=password)
+        env = dict(spec.get("env", {}))
+        if paths:
+            env["MULTISERVER_INPUTS_JSON"] = json.dumps(paths)
         remote = call_endpoint(
             node["ssh_host"], "launch_job", password=password,
             job_id=job["job_id"], command=spec.get("command"),
-            working_directory=spec.get("working_directory"), env=spec.get("env", {}),
+            working_directory=spec.get("working_directory"), env=env,
             state_dir=state_dir, gpu_indices=job.get("reserved_gpu_indices", []),
         )
         return queue.start(
