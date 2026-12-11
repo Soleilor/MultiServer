@@ -1,5 +1,6 @@
 """Operations executed at the storage or inventory endpoint."""
 
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import hashlib
 import json
@@ -352,10 +353,15 @@ def resolve_file(root, relative):
 
 
 def verify(directory, manifest):
-    for entry in manifest["files"]:
+    def verify_file(entry):
         path = resolve_file(directory, entry["path"])
         if path.stat().st_size != entry["bytes"] or digest(path) != entry["sha256"]:
             raise ValueError(f"Archive verification failed: {entry['path']}")
+
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for _ in pool.map(verify_file, manifest["files"]):
+            pass
 
 
 def published(directory, manifest):

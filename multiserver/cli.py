@@ -405,15 +405,17 @@ def make_manifest(run_id, source, spec):
     outputs = spec["outputs"]
     if not isinstance(outputs, list) or not outputs:
         raise ValueError("outputs must be a non-empty list of relative file paths")
-    files = []
-    for relative in sorted(set(outputs)):
+    def inspect(relative):
         path = resolve_file(source, relative)
         normalized = path.relative_to(source)
         if normalized.parts[0].startswith(".") or normalized.parts[0] == "manifest.json":
             raise ValueError(f"Reserved archive path: {relative}")
         if relative != normalized.as_posix():
             raise ValueError(f"Use a normalized relative path: {relative}")
-        files.append({"path": relative, "bytes": path.stat().st_size, "sha256": digest(path)})
+        return {"path": relative, "bytes": path.stat().st_size, "sha256": digest(path)}
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        files = list(pool.map(inspect, sorted(set(outputs))))
     return {"version": 1, "run_id": run_id, "metadata": metadata, "files": files}
 
 
@@ -447,9 +449,13 @@ def publish(config, run_id, source, spec, lock_dir, password=None):
             destination = str(Path(root) / "runs" / run_id)
         else:
             stage = Path(call_endpoint(host, "prepare", password=password, **params))
-            for entry in manifest["files"]:
+
+            def upload(entry):
                 relative = entry["path"]
                 transfer(source / relative, stage / relative, host=host, upload=True, resume=True, password=password)
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(upload, manifest["files"]))
             destination = call_endpoint(host, "commit", password=password, **params)
     database = config.get("task_database", str(Path.home() / ".local" / "share" / "multiserver" / "jobs.sqlite3"))
     registry = AssetRegistry(database)
