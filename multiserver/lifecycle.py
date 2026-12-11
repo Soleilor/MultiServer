@@ -90,6 +90,7 @@ class CleanupManager:
 
     def preview(self):
         assets, active_paths, protected_hashes = self._database_references()
+        canonical_paths = {os.path.realpath(asset["canonical_path"]) for asset in assets}
         eligible_assets = {}
         for asset in assets:
             if asset["verification_status"] != "verified" or asset["pinned"]:
@@ -104,7 +105,7 @@ class CleanupManager:
         cutoff = time.time() - self.retention_days * 86400
         candidates, skipped = [], []
         for root in self.roots:
-            if not root.exists() or root.is_symlink() or not root.is_dir():
+            if not root.is_dir() or root.resolve() != root:
                 skipped.append({"path": str(root), "reason": "managed cache root missing or unsafe"})
                 continue
             for current, directories, files in os.walk(root, topdown=True, followlinks=False):
@@ -134,7 +135,7 @@ class CleanupManager:
                         if not replicas:
                             skipped.append({"path": str(path), "reason": "no verified canonical asset found"})
                             continue
-                        if any(os.path.realpath(asset["canonical_path"]) == os.path.realpath(path) for asset in replicas):
+                        if os.path.realpath(path) in canonical_paths:
                             skipped.append({"path": str(path), "reason": "path is the canonical asset"})
                             continue
                         candidates.append({
@@ -199,16 +200,16 @@ class CleanupManager:
         try:
             connection.execute("BEGIN IMMEDIATE")
             assets, active_paths, protected_hashes = self._database_references()
-            verified_hashes = set()
+            canonical_paths = {os.path.realpath(asset["canonical_path"]) for asset in assets}
+            eligible_assets = {}
             for asset in assets:
                 if asset["verification_status"] != "verified" or asset["pinned"]:
                     continue
                 if asset["retention_class"] in ("critical", "publication") and asset["backup_status"] != "verified":
                     continue
-                canonical = Path(asset["canonical_path"])
-                if canonical.is_file() and not canonical.is_symlink():
-                    if canonical.stat().st_size == asset["size_bytes"] and self._sha256(canonical) == asset["sha256"]:
-                        verified_hashes.add(asset["sha256"])
+                key = (asset["size_bytes"], asset["sha256"])
+                eligible_assets.setdefault(key, []).append(asset)
+            verified_assets = {}
             deleted = list(plan.get("deleted", []))
             deleted_paths = {item["path"] for item in deleted}
             remaining = []
@@ -218,6 +219,13 @@ class CleanupManager:
                 candidate = Path(item["path"])
                 try:
                     root = next(root for root in self.roots if candidate.is_relative_to(root))
+                    relative = candidate.relative_to(root)
+                    if not relative.parts or ".." in relative.parts or root.resolve() != root or (
+                        candidate.resolve() != root / relative
+                    ):
+                        raise ValueError("path leaves the managed cache or traverses a symlink")
+                    if str(candidate.resolve()) in canonical_paths:
+                        raise ValueError("path is a registered canonical asset")
                     if candidate.is_symlink() or not candidate.is_file():
                         remaining.append(dict(item, error="path is missing, symlinked or not a regular file"))
                         continue
@@ -230,7 +238,10 @@ class CleanupManager:
                     if self._is_referenced(candidate, active_paths) or item["sha256"] in protected_hashes:
                         remaining.append(dict(item, error="now referenced by a task or pinned asset"))
                         continue
-                    if item["sha256"] not in verified_hashes:
+                    key = (item["bytes"], item["sha256"])
+                    if key not in verified_assets:
+                        verified_assets[key] = self._verify_replicas(eligible_assets.get(key, []))
+                    if not verified_assets[key]:
                         remaining.append(dict(item, error="verified canonical copy is no longer available"))
                         continue
                     self._check_open(candidate)

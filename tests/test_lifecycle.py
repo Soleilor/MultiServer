@@ -14,7 +14,7 @@ from multiserver.lifecycle import CleanupManager
 class CleanupManagerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.db = self.root / "state.sqlite3"
         self.cache = self.root / "managed-cache"
         self.cache.mkdir()
@@ -72,6 +72,43 @@ class CleanupManagerTests(unittest.TestCase):
         self.assertEqual(applied["status"], "applied")
         self.assertFalse(self.cache_file.exists())
         self.assertTrue(self.canonical.exists())
+
+    def test_apply_preserves_file_registered_as_canonical_after_preview(self):
+        plan = self.manager.preview()
+        self.registry.register({
+            "asset_type": "checkpoint", "canonical_path": str(self.cache_file),
+            "sha256": self.asset["sha256"], "size_bytes": self.asset["size_bytes"],
+        })
+        with patch.object(self.manager, "_check_open"):
+            result = self.manager.apply(plan["plan_id"], "DELETE " + plan["plan_id"])
+        self.assertTrue(self.cache_file.is_file())
+        self.assertEqual(result["last_failures"][0]["error"], "path is a registered canonical asset")
+
+    def test_apply_rejects_parent_symlink_even_if_file_identity_is_unchanged(self):
+        directory = self.cache / "nested"
+        directory.mkdir()
+        cached = self.cache_file.rename(directory / self.cache_file.name)
+        plan = self.manager.preview()
+        outside = directory.rename(self.root / "outside")
+        directory.symlink_to(outside, target_is_directory=True)
+        with patch.object(self.manager, "_check_open"):
+            result = self.manager.apply(plan["plan_id"], "DELETE " + plan["plan_id"])
+        self.assertTrue((outside / cached.name).is_file())
+        self.assertIn("traverses a symlink", result["last_failures"][0]["error"])
+
+    def test_apply_rejects_symlink_above_managed_root(self):
+        parent = self.root / "parent"
+        parent.mkdir()
+        self.cache = self.cache.rename(parent / self.cache.name)
+        self.manager.roots = [self.cache]
+        plan = self.manager.preview()
+        self.assertEqual(len(plan["candidates"]), 1)
+        outside = parent.rename(self.root / "outside")
+        parent.symlink_to(outside, target_is_directory=True)
+        with patch.object(self.manager, "_check_open"):
+            result = self.manager.apply(plan["plan_id"], "DELETE " + plan["plan_id"])
+        self.assertTrue((outside / self.cache.name / self.cache_file.name).is_file())
+        self.assertIn("traverses a symlink", result["last_failures"][0]["error"])
 
     def test_changed_file_is_not_removed(self):
         plan = self.manager.preview()
