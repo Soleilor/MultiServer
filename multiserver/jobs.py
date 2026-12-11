@@ -83,15 +83,37 @@ class JobQueue:
             path = Path(output)
             if path.is_absolute() or ".." in path.parts or not path.parts:
                 raise ValueError(f"output must be a safe relative path: {output}")
+        dependencies = spec.get("depends_on", [])
+        if not isinstance(dependencies, list) or any(
+            not isinstance(job_id, str) or not job_id.strip() for job_id in dependencies
+        ):
+            raise ValueError("depends_on must be a list of existing job IDs")
+        if len(dependencies) != len(set(dependencies)):
+            raise ValueError("depends_on must not contain duplicate job IDs")
         job_id = str(uuid.uuid4())
         now = time.time()
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if dependencies:
+                placeholders = ",".join("?" for _ in dependencies)
+                found = {
+                    row["job_id"]
+                    for row in connection.execute(
+                        f"SELECT job_id FROM jobs WHERE job_id IN ({placeholders})", dependencies
+                    )
+                }
+                missing = [dependency for dependency in dependencies if dependency not in found]
+                if missing:
+                    raise ValueError("Unknown dependency job ID(s): " + ", ".join(missing))
+            if parent_job_id is not None and connection.execute(
+                "SELECT 1 FROM jobs WHERE job_id=?", (parent_job_id,)
+            ).fetchone() is None:
+                raise ValueError("Unknown parent job ID: " + str(parent_job_id))
             connection.execute(
                 "INSERT INTO jobs(job_id,parent_job_id,name,spec_json,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
                 (job_id, parent_job_id, name.strip(), json.dumps(spec, sort_keys=True), "queued", now, now),
             )
-            row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-        return self._record(row)
+        return self.get(job_id)
 
     def list(self, state=None, limit=100):
         if state is not None and state not in STATES:
@@ -108,14 +130,65 @@ class JobQueue:
                 rows = connection.execute(
                     "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)
                 ).fetchall()
-        return [self._record(row) for row in rows]
+            states = self._dependency_snapshot(connection)
+        return [self._with_dependency_status(self._record(row), states) for row in rows]
 
     def get(self, job_id):
         with self._connect() as connection:
             row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            states = self._dependency_snapshot(connection)
         if row is None:
             raise ValueError(f"Unknown job ID: {job_id}")
-        return self._record(row)
+        return self._with_dependency_status(self._record(row), states)
+
+    @staticmethod
+    def _dependency_snapshot(connection):
+        states = {}
+        for row in connection.execute(
+            "SELECT job_id,state,spec_json,artifact_archive_status FROM jobs"
+        ):
+            spec = json.loads(row["spec_json"])
+            states[row["job_id"]] = {
+                "state": row["state"],
+                "requires_archive": bool(spec.get("outputs")),
+                "archive_status": row["artifact_archive_status"],
+            }
+        return states
+
+    @staticmethod
+    def _with_dependency_status(job, states):
+        dependency_ids = job["spec"].get("depends_on", [])
+        if not isinstance(dependency_ids, list) or any(
+            not isinstance(dependency_id, str) for dependency_id in dependency_ids
+        ):
+            job["dependency_states"] = []
+            job["dependency_status"] = "invalid"
+            return job
+        job["dependency_states"] = []
+        for dependency_id in dependency_ids:
+            dependency = states.get(dependency_id)
+            if dependency is None:
+                job["dependency_states"].append({"job_id": dependency_id, "state": "missing", "ready": False})
+                continue
+            ready = dependency["state"] == "succeeded" and (
+                not dependency["requires_archive"] or dependency["archive_status"] == "uploaded"
+            )
+            job["dependency_states"].append({
+                "job_id": dependency_id,
+                "state": dependency["state"],
+                "archive_status": dependency["archive_status"],
+                "ready": ready,
+            })
+        dependency_states = job["dependency_states"]
+        if any(item["state"] == "missing" for item in dependency_states):
+            job["dependency_status"] = "missing"
+        elif any(item["state"] in ("failed", "cancelled") for item in dependency_states):
+            job["dependency_status"] = "blocked"
+        elif all(item["ready"] for item in dependency_states):
+            job["dependency_status"] = "ready"
+        else:
+            job["dependency_status"] = "waiting"
+        return job
 
     def reservation(self, job_id):
         with self._connect() as connection:
@@ -248,6 +321,7 @@ class JobQueue:
             rows = connection.execute(
                 "SELECT * FROM jobs WHERE state='queued' AND assigned_node IS NULL ORDER BY created_at, job_id"
             ).fetchall()
+            job_states = self._dependency_snapshot(connection)
             occupied = {}
             for reservation in connection.execute(
                 "SELECT reservations.node_id,reservations.gpu_indices_json,jobs.spec_json "
@@ -262,6 +336,21 @@ class JobQueue:
                     node_resources[field] += request.get(field, 0)
             for row in rows:
                 spec = json.loads(row["spec_json"])
+                dependencies = spec.get("depends_on", [])
+                if not isinstance(dependencies, list) or any(
+                    not isinstance(dependency, str) for dependency in dependencies
+                ):
+                    continue
+                if any(
+                    dependency not in job_states
+                    or job_states[dependency]["state"] != "succeeded"
+                    or (
+                        job_states[dependency]["requires_archive"]
+                        and job_states[dependency]["archive_status"] != "uploaded"
+                    )
+                    for dependency in dependencies
+                ):
+                    continue
                 selected = _select_node(spec, cluster, occupied)
                 if selected is None:
                     continue
@@ -277,7 +366,7 @@ class JobQueue:
                 result = connection.execute(
                     "SELECT * FROM jobs WHERE job_id=?", (row["job_id"],)
                 ).fetchone()
-                result = self._record(result)
+                result = self._with_dependency_status(self._record(result), job_states)
                 result["reserved_gpu_indices"] = gpu_indices
                 result["reserved_resources"] = resource_request
                 connection.commit()

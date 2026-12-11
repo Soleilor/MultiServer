@@ -36,6 +36,79 @@ class JobQueueTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "non-negative integer"):
             self.queue.submit({"name": "pilot", "resources": {"gpu_count": -1}})
 
+    def test_dependencies_wait_until_every_prerequisite_succeeds(self):
+        cluster = {
+            "node-a": {
+                "status": "online", "cpu_count": 8,
+                "memory": {"MemAvailable": 8 * 1024 ** 3},
+                "disks": [{"available_bytes": 20 * 1024 ** 3}],
+                "gpus": [], "gpu_processes": [],
+            }
+        }
+        prerequisite = self.queue.submit({"name": "prepare-data"})
+        dependent = self.queue.submit({
+            "name": "train", "depends_on": [prerequisite["job_id"]],
+        })
+
+        reserved = self.queue.reserve_next(cluster)
+        self.assertEqual(reserved["job_id"], prerequisite["job_id"])
+        self.assertEqual(self.queue.get(dependent["job_id"])["dependency_status"], "waiting")
+        self.assertIsNone(self.queue.reserve_next(cluster))
+
+        self.queue.start(prerequisite["job_id"], "node-a", 123, "/tmp/state", "/tmp/log")
+        self.queue.finish(prerequisite["job_id"], "succeeded")
+        self.assertEqual(self.queue.get(dependent["job_id"])["dependency_status"], "ready")
+        self.assertEqual(self.queue.reserve_next(cluster)["job_id"], dependent["job_id"])
+
+    def test_dependency_waits_for_required_output_archive(self):
+        cluster = {
+            "node-a": {
+                "status": "online", "cpu_count": 8,
+                "memory": {"MemAvailable": 8 * 1024 ** 3},
+                "disks": [{"available_bytes": 20 * 1024 ** 3}],
+                "gpus": [], "gpu_processes": [],
+            }
+        }
+        prerequisite = self.queue.submit({
+            "name": "prepare-data", "outputs": ["prepared/data.bin"],
+        })
+        dependent = self.queue.submit({
+            "name": "train", "depends_on": [prerequisite["job_id"]],
+        })
+        with self.queue._connect() as connection:
+            connection.execute(
+                "UPDATE jobs SET state='succeeded' WHERE job_id=?", (prerequisite["job_id"],)
+            )
+        self.assertEqual(self.queue.get(dependent["job_id"])["dependency_status"], "waiting")
+        self.assertIsNone(self.queue.reserve_next(cluster))
+
+        self.queue.set_artifact_archive(prerequisite["job_id"], "uploaded")
+        self.assertEqual(self.queue.get(dependent["job_id"])["dependency_status"], "ready")
+        self.assertEqual(self.queue.reserve_next(cluster)["job_id"], dependent["job_id"])
+
+    def test_failed_dependency_stays_queued_and_is_reported_as_blocked(self):
+        prerequisite = self.queue.submit({"name": "prepare-data"})
+        dependent = self.queue.submit({
+            "name": "train", "depends_on": [prerequisite["job_id"]],
+        })
+        with self.queue._connect() as connection:
+            connection.execute(
+                "UPDATE jobs SET state='failed' WHERE job_id=?", (prerequisite["job_id"],)
+            )
+        self.assertEqual(self.queue.get(dependent["job_id"])["dependency_status"], "blocked")
+        self.assertIsNone(self.queue.reserve_next({}))
+        self.assertEqual(self.queue.get(dependent["job_id"])["state"], "queued")
+
+    def test_rejects_unknown_duplicate_and_malformed_dependencies(self):
+        for dependencies in (["missing-job"], ["job", "job"], "job"):
+            with self.subTest(dependencies=dependencies):
+                with self.assertRaises(ValueError):
+                    self.queue.submit({"name": "invalid-dependencies", "depends_on": dependencies})
+        prerequisite = self.queue.submit({"name": "prerequisite"})
+        child = self.queue.submit({"name": "child", "depends_on": [prerequisite["job_id"]]})
+        self.assertEqual(child["dependency_status"], "waiting")
+        self.assertEqual(child["dependency_states"][0]["job_id"], prerequisite["job_id"])
+
     def test_reservation_excludes_external_and_already_reserved_gpus(self):
         cluster = {
             "node-a": {

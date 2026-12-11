@@ -168,7 +168,10 @@ def create_app(config_path=None, queue=None):
     @app.post("/api/jobs", status_code=201)
     def submit_job(submission: JobSubmission):
         values = submission.model_dump() if hasattr(submission, "model_dump") else submission.dict()
-        return job_queue.submit(values)
+        try:
+            return job_queue.submit(values)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
 
     @app.post("/api/jobs/schedule")
     def schedule_job():

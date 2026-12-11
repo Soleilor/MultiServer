@@ -45,6 +45,16 @@ class ApiTests(unittest.TestCase):
         listed = self.client.get("/api/jobs")
         self.assertEqual(listed.json()[0]["job_id"], created.json()["job_id"])
 
+    def test_job_dependency_validation_returns_client_error(self):
+        response = self.client.post("/api/jobs", json={
+            "name": "dependent",
+            "command": ["python", "run.py"],
+            "working_directory": "/tmp",
+            "depends_on": ["missing-job"],
+        })
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("Unknown dependency", response.json()["detail"])
+
     def test_asset_registration_search_and_pin_need_no_login(self):
         payload = {
             "asset_type": "checkpoint",
