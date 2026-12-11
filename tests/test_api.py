@@ -19,6 +19,7 @@ class ApiTests(unittest.TestCase):
         (root / "cache").mkdir()
         self.config.write_text(json.dumps({
             "nodes": {}, "assets": {}, "managed_cache_roots": [str(root / "cache")],
+            "task_database": str(root / "jobs.sqlite3"),
         }))
         self.queue = JobQueue(root / "jobs.sqlite3")
         self.client = TestClient(create_app(self.config, self.queue))
@@ -33,6 +34,21 @@ class ApiTests(unittest.TestCase):
         response = self.client.get("/api/cluster")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {})
+
+    def test_projects_merges_asset_and_job_ids_beyond_the_recent_job_window(self):
+        self.queue.submit({"name": "old", "project": "old-project"})
+        self.queue.submit_many([{"name": "new", "project": "shared"}] * 1000)
+        self.queue.submit({"name": "unclassified"})
+        for project in ("archive-only", "shared"):
+            self.client.app.state.assets.register({
+                "asset_type": "artifact", "canonical_path": "/archive/" + project,
+                "sha256": hashlib.sha256(project.encode()).hexdigest(),
+                "size_bytes": 1, "project_id": project,
+            })
+        self.assertEqual(
+            self.client.get("/api/projects").json(),
+            ["archive-only", "old-project", "shared"],
+        )
 
     def test_cluster_response_includes_reserved_gpu_indices(self):
         self.queue.submit({

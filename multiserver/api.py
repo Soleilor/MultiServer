@@ -15,6 +15,7 @@ from .assets import AssetRegistry
 from .jobs import JobQueue
 from .experiments import compare_experiments
 from .lifecycle import CleanupManager
+from .projects import list_projects
 from .sweeps import expand_parameter_sweep
 
 
@@ -127,6 +128,10 @@ def create_app(config_path=None, queue=None):
             return compare_experiments(experiment_ids, config, job_queue, registry, password=ssh_password)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/projects")
+    def get_projects():
+        return list_projects(job_queue, registry)
 
     @app.get("/api/assets")
     def search_assets(

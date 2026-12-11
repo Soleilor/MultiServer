@@ -28,6 +28,7 @@ from .assets import AssetRegistry
 from .jobs import JobQueue
 from .experiments import compare_experiments
 from .lifecycle import CleanupManager
+from .projects import list_projects
 from .sweeps import expand_parameter_sweep
 from .weft_backend import WeftBackend
 
@@ -720,6 +721,9 @@ def parser():
     pin = asset_commands.add_parser("pin", help="protect an asset from retention cleanup")
     pin.add_argument("asset_id")
     pin.add_argument("--unpin", action="store_true")
+    projects = commands.add_parser("projects", help="list research projects")
+    project_commands = projects.add_subparsers(dest="projects_command", required=True)
+    project_commands.add_parser("list", help="list project IDs from experiments and assets")
     experiments = commands.add_parser("experiments", help="compare recorded experiments")
     experiment_commands = experiments.add_subparsers(dest="experiments_command", required=True)
     compare = experiment_commands.add_parser("compare", help="compare configs and registered metrics")
@@ -773,6 +777,8 @@ def main():
             else:
                 confirmation = input("Type DELETE {} to apply this exact manifest: ".format(args.apply))
                 result = cleaner.apply(args.apply, confirmation)
+        elif args.command == "projects":
+            result = list_projects(queue, registry)
         elif args.command == "experiments":
             result = compare_experiments(args.experiment_ids, config, queue, registry)
         elif args.command == "scheduler":

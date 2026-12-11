@@ -10,6 +10,7 @@ from .cli import cluster_status, publish, refresh_job, run_next_job
 from .jobs import JobQueue
 from .experiments import compare_experiments
 from .lifecycle import CleanupManager
+from .projects import list_projects
 from .sweeps import expand_parameter_sweep
 
 
@@ -57,12 +58,7 @@ class Gateway:
                 limit=arguments.get("limit", 100),
             )
         if name == "list_projects":
-            projects = {asset["project_id"] for asset in self.assets.search(limit=1000) if asset["project_id"]}
-            for job in self.jobs.list(limit=1000):
-                project = job["spec"].get("project")
-                if project:
-                    projects.add(project)
-            return sorted(projects)
+            return list_projects(self.jobs, self.assets)
         if name == "search_experiments":
             query = arguments.get("query", "").lower()
             project = arguments.get("project_id")
