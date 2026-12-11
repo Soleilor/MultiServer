@@ -29,6 +29,14 @@ class JobQueue:
                 error TEXT
             )""")
             connection.execute("CREATE INDEX IF NOT EXISTS jobs_state_created ON jobs(state, created_at)")
+            connection.execute("""CREATE TABLE IF NOT EXISTS reservations (
+                job_id TEXT NOT NULL REFERENCES jobs(job_id),
+                node_id TEXT NOT NULL,
+                gpu_indices_json TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY(job_id),
+                UNIQUE(node_id, gpu_indices_json, job_id)
+            )""")
 
     def _connect(self):
         connection = sqlite3.connect(str(self.database), timeout=30)
@@ -97,6 +105,8 @@ class JobQueue:
                 "UPDATE jobs SET state='cancelled',updated_at=? WHERE job_id=? AND state='queued'",
                 (now, job_id),
             )
+            if cursor.rowcount == 1:
+                connection.execute("DELETE FROM reservations WHERE job_id=?", (job_id,))
             row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         if row is None:
             raise ValueError(f"Unknown job ID: {job_id}")
@@ -109,3 +119,79 @@ class JobQueue:
         if original["state"] not in ("failed", "cancelled"):
             raise ValueError(f"Only failed or cancelled jobs can be retried, current state is {original['state']}")
         return self.submit(original["spec"], parent_job_id=job_id)
+
+    def reserve_next(self, cluster):
+        """Atomically assign the oldest feasible queued job and reserve its GPUs."""
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                "SELECT * FROM jobs WHERE state='queued' AND assigned_node IS NULL ORDER BY created_at, job_id"
+            ).fetchall()
+            occupied = {}
+            for reservation in connection.execute(
+                "SELECT node_id,gpu_indices_json FROM reservations"
+            ).fetchall():
+                occupied.setdefault(reservation["node_id"], set()).update(
+                    json.loads(reservation["gpu_indices_json"])
+                )
+            for row in rows:
+                spec = json.loads(row["spec_json"])
+                selected = _select_node(spec, cluster, occupied)
+                if selected is None:
+                    continue
+                node_id, gpu_indices = selected
+                connection.execute(
+                    "INSERT INTO reservations(job_id,node_id,gpu_indices_json,created_at) VALUES(?,?,?,?)",
+                    (row["job_id"], node_id, json.dumps(gpu_indices), now),
+                )
+                connection.execute(
+                    "UPDATE jobs SET assigned_node=?,updated_at=? WHERE job_id=? AND state='queued' AND assigned_node IS NULL",
+                    (node_id, now, row["job_id"]),
+                )
+                result = connection.execute(
+                    "SELECT * FROM jobs WHERE job_id=?", (row["job_id"],)
+                ).fetchone()
+                result = self._record(result)
+                result["reserved_gpu_indices"] = gpu_indices
+                connection.commit()
+                return result
+            connection.commit()
+        return None
+
+
+def _select_node(spec, cluster, occupied=None):
+    occupied = occupied or {}
+    requirements = spec.get("resources", {})
+    restrictions = set(requirements.get("node_restrictions", []))
+    required_gpus = requirements.get("gpu_count", 0)
+    min_memory = requirements.get("min_gpu_memory_mib", 0)
+    for node_id, node in cluster.items():
+        if node.get("status") != "online":
+            continue
+        if restrictions and node_id not in restrictions:
+            continue
+        if requirements.get("gpu_type") and not any(
+            requirements["gpu_type"].lower() in gpu["name"].lower()
+            for gpu in node.get("gpus", [])
+        ):
+            continue
+        memory = node.get("memory", {})
+        if requirements.get("cpu_count", 0) > node.get("cpu_count", 0):
+            continue
+        if requirements.get("ram_mib", 0) * 1024 * 1024 > memory.get("MemAvailable", 0):
+            continue
+        if requirements.get("scratch_gib", 0) * 1024 ** 3 > sum(
+            disk.get("available_bytes", 0) for disk in node.get("disks", [])
+        ):
+            continue
+        processes = {process.get("gpu_uuid") for process in node.get("gpu_processes", [])}
+        free = [
+            gpu for gpu in node.get("gpus", [])
+            if gpu.get("uuid") not in processes
+            and gpu.get("index") not in occupied.get(node_id, set())
+            and gpu.get("memory_total_mib", 0) - gpu.get("memory_used_mib", 0) >= min_memory
+        ]
+        if len(free) >= required_gpus:
+            return node_id, [gpu["index"] for gpu in free[:required_gpus]]
+    return None

@@ -53,9 +53,12 @@ CFG="$HOME/.config/multiserver/cluster.json"
 "$MS" --config "$CFG" jobs status JOB_ID
 "$MS" --config "$CFG" jobs cancel JOB_ID
 "$MS" --config "$CFG" jobs retry JOB_ID
+"$MS" --config "$CFG" jobs schedule
 ```
 
-当前队列负责持久化提交和状态查询。`cancel` 只允许取消尚未派发的 queued 任务；此版本还没有 worker 执行器，因此新提交任务保持 queued，调度和运行日志接口将在 SSH worker 后端接入。
+`schedule` 读取实时集群状态，按 GPU 型号与数量、空闲显存、CPU、可用内存、临时盘和节点限制选择节点，并在 SQLite 事务中预留 GPU。已被外部 GPU 进程占用或已由队列预留的 GPU 不会重复分配。SSH 后端无法阻止未登记进程在预留后启动，因此共享集群的严格隔离仍需管理员配置 Slurm/cgroup。
+
+当前任务队列和调度器负责持久化提交及资源预留，尚无 SSH worker 执行器，已分配任务仍保持 queued。`cancel` 只允许取消 queued 任务并释放其预留。运行状态、日志和失败恢复执行需接入 worker 后端。
 
 ## 实验工作流
 

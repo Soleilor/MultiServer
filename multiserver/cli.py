@@ -241,6 +241,7 @@ def parser():
     cancel.add_argument("job_id")
     retry = job_commands.add_parser("retry", help="create a new queued attempt from a failed job")
     retry.add_argument("job_id")
+    job_commands.add_parser("schedule", help="reserve resources for the oldest feasible queued job")
     commands.add_parser("audit", help="list disk and inode capacity at configured paths")
     asset = commands.add_parser("fetch", help="download and verify a registered asset")
     asset.add_argument("asset_id")
@@ -271,8 +272,11 @@ def main():
                 result = queue.get(args.job_id)
             elif args.jobs_command == "cancel":
                 result = queue.cancel(args.job_id)
-            else:
+            elif args.jobs_command == "retry":
                 result = queue.retry(args.job_id)
+            else:
+                cluster = cluster_status(config, password=password)
+                result = queue.reserve_next(cluster)
         elif args.command == "cluster":
             result = cluster_status(config, password=password)
         elif args.command == "audit":

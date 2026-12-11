@@ -35,6 +35,25 @@ class JobQueueTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "non-negative integer"):
             self.queue.submit({"name": "pilot", "resources": {"gpu_count": -1}})
 
+    def test_reservation_excludes_external_and_already_reserved_gpus(self):
+        cluster = {
+            "node-a": {
+                "status": "online", "cpu_count": 16,
+                "memory": {"MemAvailable": 32 * 1024 ** 3},
+                "disks": [{"available_bytes": 100 * 1024 ** 3}],
+                "gpus": [
+                    {"index": 0, "uuid": "gpu-0", "name": "A100", "memory_total_mib": 40000, "memory_used_mib": 0},
+                    {"index": 1, "uuid": "gpu-1", "name": "A100", "memory_total_mib": 40000, "memory_used_mib": 0},
+                ],
+                "gpu_processes": [{"gpu_uuid": "gpu-0", "pid": 10}],
+            }
+        }
+        self.queue.submit({"name": "first", "resources": {"gpu_count": 1, "gpu_type": "A100"}})
+        self.queue.submit({"name": "second", "resources": {"gpu_count": 1, "gpu_type": "A100"}})
+        first = self.queue.reserve_next(cluster)
+        self.assertEqual(first["reserved_gpu_indices"], [1])
+        self.assertIsNone(self.queue.reserve_next(cluster))
+
 
 if __name__ == "__main__":
     unittest.main()
