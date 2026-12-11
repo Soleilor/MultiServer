@@ -10,6 +10,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from .cli import cluster_status, refresh_job, run_next_job
+from .assets import AssetRegistry
 from .jobs import JobQueue
 
 
@@ -27,6 +28,22 @@ class JobSubmission(BaseModel):
     depends_on: list[str] = Field(default_factory=list)
 
 
+class AssetRegistration(BaseModel):
+    asset_type: str
+    sha256: str
+    size_bytes: int
+    canonical_path: str
+    original_path: Optional[str] = None
+    project_id: Optional[str] = None
+    experiment_id: Optional[str] = None
+    git_revision: Optional[str] = None
+    dataset_version: Optional[str] = None
+    dependencies: list[str] = Field(default_factory=list)
+    pinned: bool = False
+    retention_class: str = "standard"
+    backup_status: str = "unknown"
+
+
 def create_app(config_path=None, queue=None):
     path = Path(config_path or os.environ.get("MULTISERVER_CONFIG", ""))
     if not str(path):
@@ -37,9 +54,11 @@ def create_app(config_path=None, queue=None):
         os.environ.get("MULTISERVER_DATABASE", str(Path.home() / ".local/share/multiserver/jobs.sqlite3")),
     )
     job_queue = queue or JobQueue(database)
+    registry = AssetRegistry(database)
     app = FastAPI(title="MultiServer API", version="0.1.0")
     app.state.config = config
     app.state.queue = job_queue
+    app.state.assets = registry
 
     def authorize(required_scope):
         def dependency(authorization=Header(default=None)):
@@ -69,6 +88,35 @@ def create_app(config_path=None, queue=None):
             return [refresh_job(config, job_queue, job) for job in jobs]
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/assets", dependencies=[Depends(read_access)])
+    def search_assets(query=None, asset_type=None, project_id=None, pinned=None, limit=100):
+        try:
+            return registry.search(query, asset_type, project_id, pinned, limit)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/assets/{asset_id}", dependencies=[Depends(read_access)])
+    def get_asset(asset_id):
+        try:
+            return registry.get(asset_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/assets", status_code=201, dependencies=[Depends(write_access)])
+    def register_asset(asset: AssetRegistration):
+        values = asset.model_dump() if hasattr(asset, "model_dump") else asset.dict()
+        try:
+            return registry.register(values)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.post("/api/assets/{asset_id}/pin", dependencies=[Depends(write_access)])
+    def pin_asset(asset_id, pinned=True):
+        try:
+            return registry.pin(asset_id, pinned=pinned)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
 
     @app.get("/api/jobs/{job_id}", dependencies=[Depends(read_access)])
     def get_job(job_id):

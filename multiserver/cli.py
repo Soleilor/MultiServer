@@ -19,6 +19,7 @@ import getpass
 import yaml
 
 from .endpoint import digest, dispatch, resolve_file
+from .assets import AssetRegistry
 from .jobs import JobQueue
 
 
@@ -272,7 +273,29 @@ def publish(config, run_id, source, spec, lock_dir, password=None):
             relative = entry["path"]
             transfer(source / relative, stage / relative, host=host, upload=True, resume=True, password=password)
         destination = call_endpoint(host, "commit", password=password, **params)
-    return {"run_id": run_id, "path": destination, "existing": False}
+    database = config.get("task_database", str(Path.home() / ".local" / "share" / "multiserver" / "jobs.sqlite3"))
+    registry = AssetRegistry(database)
+    metadata = spec.get("metadata", {})
+    registered = []
+    for entry in manifest["files"]:
+        suffix = Path(entry["path"]).suffix.lower()
+        asset_type = "checkpoint" if suffix in (".pt", ".pth", ".ckpt", ".safetensors") else "artifact"
+        registered.append(registry.register({
+            "asset_type": asset_type,
+            "project_id": metadata.get("project_id"),
+            "experiment_id": run_id,
+            "git_revision": metadata.get("git_revision"),
+            "dataset_version": metadata.get("dataset_version"),
+            "sha256": entry["sha256"],
+            "size_bytes": entry["bytes"],
+            "original_path": str(source / entry["path"]),
+            "canonical_path": str(Path(root) / "runs" / run_id / entry["path"]),
+            "dependencies": metadata.get("input_assets", []),
+            "retention_class": metadata.get("retention_class", "standard"),
+            "backup_status": metadata.get("backup_status", "unknown"),
+            "verification_status": "verified",
+        }))
+    return {"run_id": run_id, "path": destination, "existing": False, "assets": registered}
 
 
 def parser():
@@ -300,6 +323,26 @@ def parser():
     job_commands.add_parser("run-next", help="reserve resources and launch one experiment remotely")
     logs = job_commands.add_parser("logs", help="read the latest remote job log output")
     logs.add_argument("job_id")
+    assets = commands.add_parser("assets", help="register, search and pin research assets")
+    asset_commands = assets.add_subparsers(dest="assets_command", required=True)
+    register = asset_commands.add_parser("register", help="register and hash a local asset")
+    register.add_argument("path", type=Path)
+    register.add_argument("--type", required=True)
+    register.add_argument("--canonical-path")
+    register.add_argument("--project")
+    register.add_argument("--experiment")
+    register.add_argument("--git-revision")
+    register.add_argument("--dataset-version")
+    register.add_argument("--retention-class", default="standard")
+    search = asset_commands.add_parser("search", help="search the asset registry")
+    search.add_argument("query", nargs="?")
+    search.add_argument("--type")
+    search.add_argument("--project")
+    search.add_argument("--pinned", action="store_true", default=None)
+    search.add_argument("--limit", type=int, default=100)
+    pin = asset_commands.add_parser("pin", help="protect an asset from retention cleanup")
+    pin.add_argument("asset_id")
+    pin.add_argument("--unpin", action="store_true")
     commands.add_parser("audit", help="list disk and inode capacity at configured paths")
     asset = commands.add_parser("fetch", help="download and verify a registered asset")
     asset.add_argument("asset_id")
@@ -320,7 +363,32 @@ def main():
         password = getpass.getpass("SSH password (used in memory only): ") if args.password_auth else None
         database = config.get("task_database", str(Path.home() / ".local" / "share" / "multiserver" / "jobs.sqlite3"))
         queue = JobQueue(database)
-        if args.command == "jobs":
+        registry = AssetRegistry(database)
+        if args.command == "assets":
+            if args.assets_command == "register":
+                if args.path.is_symlink():
+                    raise ValueError("Asset path must be a regular non-symlink file")
+                path = args.path.resolve(strict=True)
+                if not path.is_file():
+                    raise ValueError("Asset path must be a regular non-symlink file")
+                result = registry.register({
+                    "asset_type": args.type, "project_id": args.project,
+                    "experiment_id": args.experiment, "git_revision": args.git_revision,
+                    "dataset_version": args.dataset_version,
+                    "sha256": AssetRegistry.checksum(path), "size_bytes": path.stat().st_size,
+                    "original_path": str(path),
+                    "canonical_path": args.canonical_path or str(path),
+                    "retention_class": args.retention_class,
+                    "verification_status": "verified",
+                })
+            elif args.assets_command == "search":
+                result = registry.search(
+                    query=args.query, asset_type=args.type, project_id=args.project,
+                    pinned=args.pinned, limit=args.limit,
+                )
+            else:
+                result = registry.pin(args.asset_id, pinned=not args.unpin)
+        elif args.command == "jobs":
             if args.jobs_command == "submit":
                 spec = yaml.safe_load(args.spec.read_text())
                 result = queue.submit(spec)

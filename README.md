@@ -109,4 +109,16 @@ export MULTISERVER_WRITE_TOKEN="<write-token>"
 multiserver-api
 ```
 
-提供 `/api/cluster`、`/api/jobs`、任务状态、提交、取消、重试、日志、资源预留和执行接口。公开的 `/api/health` 只报告服务可用性。写入操作需要写令牌，查询操作需要读令牌。绑定外部接口前应由部署环境提供 TLS 和令牌保管。
+提供 `/api/cluster`、`/api/jobs`、任务状态、提交、取消、重试、日志、资源预留和执行接口，以及 `/api/assets` 检索、登记、详情和 pin 接口。公开的 `/api/health` 只报告服务可用性。写入操作需要写令牌，查询操作需要读令牌。绑定外部接口前应由部署环境提供 TLS 和令牌保管。
+
+## 资产注册
+
+成功发布实验产物后，CLI 会把清单中的文件写入本地 SQLite 资产目录，保存 SHA-256、大小、项目和实验来源、代码版本、依赖、保留级别及备份与校验状态。检查点扩展名会被分类为 checkpoint。手工登记本地文件时 CLI 会先计算校验值：
+
+```bash
+"$MS" --config "$CFG" assets register /path/to/best.pt --type checkpoint --project frb --experiment run-001 --git-revision FULL_COMMIT
+"$MS" --config "$CFG" assets search --project frb
+"$MS" --config "$CFG" assets pin ASSET_ID
+```
+
+REST API 的资产登记接受调用者提供的校验值，并将校验状态记为 `unverified`；需在资产实际存储位置完成校验后，才能作为已验证归档对待。公开 API 支持检索、详情和 pin 状态维护。
