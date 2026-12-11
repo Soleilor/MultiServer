@@ -28,7 +28,7 @@ def inventory(roots, usage_paths):
                 "available_bytes": stats.f_bavail * stats.f_frsize,
                 "available_inodes": stats.f_favail,
                 "filesystem": subprocess.check_output(
-                    ["df", "-P", root], text=True
+                ["df", "-P", root], universal_newlines=True
                 ).splitlines()[-1],
             }
             results.append(result)
@@ -36,7 +36,9 @@ def inventory(roots, usage_paths):
             results.append({"path": root, "error": str(exc)})
     for root in usage_paths:
         try:
-            size = subprocess.check_output(["du", "-skx", root], text=True).split()[0]
+            size = subprocess.check_output(
+                ["du", "-skx", root], universal_newlines=True
+            ).split()[0]
             results.append({"path": root, "allocated_bytes": int(size) * 1024})
         except (OSError, subprocess.CalledProcessError) as exc:
             results.append({"path": root, "error": str(exc)})

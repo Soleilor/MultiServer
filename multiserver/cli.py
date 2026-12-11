@@ -1,6 +1,7 @@
 """Inventory servers, fetch versioned assets, and publish experiment results."""
 
 import argparse
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import hashlib
@@ -37,11 +38,13 @@ def absolute_path(value):
     return path
 
 
-def run_ssh(host, remote_command, password=None):
+def run_ssh(host, remote_command, password=None, input_data=None):
     alias = identifier(host)
     command = ["ssh", "-o", "ConnectTimeout=8", alias, remote_command]
     if password is None:
-        return subprocess.run(command, check=True, text=True, capture_output=True).stdout
+        return subprocess.run(
+            command, check=True, text=True, capture_output=True, input=input_data
+        ).stdout
     command[2:2] = [
         "-o", "PreferredAuthentications=password,keyboard-interactive",
         "-o", "PubkeyAuthentication=no",
@@ -50,7 +53,7 @@ def run_ssh(host, remote_command, password=None):
     environment["SSHPASS"] = password
     process = subprocess.run(
         ["sshpass", "-e", *command],
-        check=False, text=True, capture_output=True, env=environment,
+        check=False, text=True, capture_output=True, env=environment, input=input_data,
     )
     if process.returncode:
         raise RuntimeError(
@@ -63,10 +66,13 @@ def run_ssh(host, remote_command, password=None):
 def call_endpoint(host, operation, password=None, **data):
     if host is None:
         return dispatch(operation, data)
+    encoded_source = base64.b64encode(ENDPOINT_SOURCE.read_bytes()).decode("ascii")
     command = shlex.join([
-        "python3", "-c", ENDPOINT_SOURCE.read_text(), operation,
+        "python3", "-c",
+        f'import base64;exec(base64.b64decode("{encoded_source}"))',
+        operation,
     ])
-    output = run_ssh(host, command, password=password)
+    output = run_ssh(host, command, password=password, input_data=json.dumps(data))
     return json.loads(output)
 
 
