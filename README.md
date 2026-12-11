@@ -87,7 +87,7 @@ resources:
 
 通过 `jobs run-next` 为一个可行任务预留资源并启动远程 worker。Worker 在服务器用户态独立运行，日志和状态保存在节点的 `worker_state_dir`，默认位于 `~/.local/state/multiserver/jobs`。用 `jobs status` 轮询状态、`jobs logs` 读取日志、`jobs cancel` 显式发送终止信号。
 
-持续自动调度可在持有集群 SSH 凭据的控制主机运行 `multiserver --config "$CFG" scheduler run`。Linux 用户服务模板见 `deploy/multiserver-scheduler.service`。同一控制主机需能用批处理 SSH 登录配置的 Worker 和存储端，否则对应工作会记录失败并在下一轮重试可运行任务。
+持续自动调度可在持有集群 SSH 凭据的控制主机运行 `multiserver --config "$CFG" scheduler run`。若主机管理员已启用 systemd user lingering，可安装 `deploy/multiserver-api.service` 与 `deploy/multiserver-scheduler.service`。没有 lingering 或 root 权限时，可用 `deploy/multiserver-start-tmux.sh`、`multiserver-run-api.sh` 和 `multiserver-run-scheduler.sh`，并在该用户的 `crontab` 添加 `@reboot $HOME/.local/share/multiserver/source/deploy/multiserver-start-tmux.sh`。脚本从 mode 0600 的 `~/.config/multiserver/credentials.env` 读取凭据，不将密码放进命令行。部署后确认控制主机能通过 SSH 登录 Worker 和存储端，否则相应任务无法调度或归档。
 
 若配置 `outputs`，任务成功后 `jobs status`、`jobs list`、API 或 MCP 查询会按该相对路径清单从 Worker 拉回文件，逐一核对大小和 SHA-256，再发布到配置的中心存储并登记来源。归档失败会保留 `artifact_archive_status=failed` 和错误信息，后续状态查询会重试。没有 `outputs` 的任务不会自动归档文件。
 
