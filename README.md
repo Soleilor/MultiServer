@@ -58,7 +58,26 @@ CFG="$HOME/.config/multiserver/cluster.json"
 
 `schedule` 读取实时集群状态，按 GPU 型号与数量、空闲显存、CPU、可用内存、临时盘和节点限制选择节点，并在 SQLite 事务中预留 GPU。已被外部 GPU 进程占用或已由队列预留的 GPU 不会重复分配。SSH 后端无法阻止未登记进程在预留后启动，因此共享集群的严格隔离仍需管理员配置 Slurm/cgroup。
 
-当前任务队列和调度器负责持久化提交及资源预留，尚无 SSH worker 执行器，已分配任务仍保持 queued。`cancel` 只允许取消 queued 任务并释放其预留。运行状态、日志和失败恢复执行需接入 worker 后端。
+任务 YAML 的执行字段使用参数数组，避免 shell 字符串拼接：
+
+```yaml
+name: frb-evaluation
+working_directory: /home/liq/Code/FRB信号检测
+command: [python, evaluate.py, --config, config.yaml]
+env:
+  OMP_NUM_THREADS: "4"
+resources:
+  gpu_type: A100
+  gpu_count: 1
+  min_gpu_memory_mib: 16000
+  cpu_count: 4
+  ram_mib: 16000
+  scratch_gib: 20
+```
+
+通过 `jobs run-next` 为一个可行任务预留资源并启动远程 worker。Worker 在服务器用户态独立运行，日志和状态保存在节点的 `worker_state_dir`，默认位于 `~/.local/state/multiserver/jobs`。用 `jobs status` 轮询状态、`jobs logs` 读取日志、`jobs cancel` 显式发送终止信号。
+
+共享集群上 SSH 资源预留无法阻止未登记进程在预留之后启动。worker 不会因心跳超时自动重复执行任务。任务启动信息丢失时需要先在节点核对状态文件与进程，再人工恢复或重试。
 
 ## 实验工作流
 

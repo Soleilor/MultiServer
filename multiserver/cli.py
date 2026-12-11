@@ -142,6 +142,61 @@ def cluster_status(config, password=None):
         return dict(pool.map(inspect, config["nodes"].items()))
 
 
+def node_for_job(config, job):
+    node = config["nodes"].get(job["assigned_node"])
+    if node is None or not node.get("ssh_host"):
+        raise ValueError(f"No SSH host configured for assigned node {job['assigned_node']}")
+    return node
+
+
+def run_next_job(config, queue, password=None):
+    job = queue.reserve_next(cluster_status(config, password=password))
+    if job is None:
+        return {"status": "no_feasible_job"}
+    spec = job["spec"]
+    node = config["nodes"][job["assigned_node"]]
+    state_dir = node.get("worker_state_dir", "~/.local/state/multiserver/jobs")
+    remote = None
+    try:
+        remote = call_endpoint(
+            node["ssh_host"], "launch_job", password=password,
+            job_id=job["job_id"], command=spec.get("command"),
+            working_directory=spec.get("working_directory"), env=spec.get("env", {}),
+            state_dir=state_dir, gpu_indices=job.get("reserved_gpu_indices", []),
+        )
+        return queue.start(
+            job["job_id"], job["assigned_node"], remote["worker_pid"],
+            remote["state_path"], remote["log_path"],
+        )
+    except Exception as exc:
+        if remote is not None and remote.get("worker_pid"):
+            try:
+                call_endpoint(
+                    node["ssh_host"], "cancel_job", password=password,
+                    state_path=remote["state_path"],
+                )
+            except Exception:
+                pass
+        queue.fail_launch(job["job_id"], str(exc))
+        raise
+
+
+def refresh_job(config, queue, job, password=None):
+    if job["state"] != "running":
+        return job
+    node = node_for_job(config, job)
+    remote = call_endpoint(
+        node["ssh_host"], "job_status", password=password,
+        state_path=job["remote_state_path"],
+    )
+    if remote.get("status") in ("succeeded", "failed", "cancelled"):
+        return queue.finish(job["job_id"], remote["status"])
+    if remote.get("status") == "stale":
+        return queue.finish(job["job_id"], "failed", error="Worker disappeared before recording a terminal state")
+    job["remote"] = remote
+    return job
+
+
 def fetch(config, asset_id, cache, password=None):
     asset = config["assets"][identifier(asset_id)]
     checksum = asset["sha256"]
@@ -242,6 +297,9 @@ def parser():
     retry = job_commands.add_parser("retry", help="create a new queued attempt from a failed job")
     retry.add_argument("job_id")
     job_commands.add_parser("schedule", help="reserve resources for the oldest feasible queued job")
+    job_commands.add_parser("run-next", help="reserve resources and launch one experiment remotely")
+    logs = job_commands.add_parser("logs", help="read the latest remote job log output")
+    logs.add_argument("job_id")
     commands.add_parser("audit", help="list disk and inode capacity at configured paths")
     asset = commands.add_parser("fetch", help="download and verify a registered asset")
     asset.add_argument("asset_id")
@@ -269,11 +327,28 @@ def main():
             elif args.jobs_command == "list":
                 result = queue.list(state=args.state, limit=args.limit)
             elif args.jobs_command == "status":
-                result = queue.get(args.job_id)
+                result = refresh_job(config, queue, queue.get(args.job_id), password=password)
             elif args.jobs_command == "cancel":
-                result = queue.cancel(args.job_id)
+                existing = queue.get(args.job_id)
+                if existing["state"] == "running":
+                    node = node_for_job(config, existing)
+                    result = call_endpoint(
+                        node["ssh_host"], "cancel_job", password=password,
+                        state_path=existing["remote_state_path"],
+                    )
+                else:
+                    result = queue.cancel(args.job_id)
             elif args.jobs_command == "retry":
                 result = queue.retry(args.job_id)
+            elif args.jobs_command == "logs":
+                existing = queue.get(args.job_id)
+                node = node_for_job(config, existing)
+                result = call_endpoint(
+                    node["ssh_host"], "job_logs", password=password,
+                    log_path=existing["log_path"],
+                )
+            elif args.jobs_command == "run-next":
+                result = run_next_job(config, queue, password=password)
             else:
                 cluster = cluster_status(config, password=password)
                 result = queue.reserve_next(cluster)
@@ -303,7 +378,7 @@ def main():
         ):
             return 1
         return 0
-    except (OSError, TypeError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+    except (OSError, TypeError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"multiserver: {exc}", file=sys.stderr)
         return 1
 

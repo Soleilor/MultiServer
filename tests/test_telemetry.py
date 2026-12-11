@@ -1,7 +1,12 @@
 import unittest
 from unittest.mock import patch
+import json
+import sys
+import tempfile
+import time
+from pathlib import Path
 
-from multiserver.endpoint import dispatch, telemetry
+from multiserver.endpoint import dispatch, job_status, launch_job, telemetry
 
 
 class TelemetryTests(unittest.TestCase):
@@ -32,6 +37,25 @@ class TelemetryTests(unittest.TestCase):
         result = telemetry([])
         self.assertEqual(result["gpus"], [])
         self.assertEqual(result["gpu_processes"], [])
+
+    def test_remote_runner_records_completion_and_log(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = launch_job({
+                "job_id": "12345678-1234-1234-1234-123456789abc",
+                "command": [sys.executable, "-c", "print('worker-ok')"],
+                "working_directory": directory,
+                "state_dir": directory + "/state",
+                "env": {},
+                "gpu_indices": [],
+            })
+            state = {"status": "starting"}
+            for _ in range(100):
+                state = job_status({"state_path": result["state_path"]})
+                if state.get("status") in ("succeeded", "failed"):
+                    break
+                time.sleep(0.05)
+            self.assertEqual(state["status"], "succeeded")
+            self.assertIn("worker-ok", Path(result["log_path"]).read_text())
 
 
 if __name__ == "__main__":

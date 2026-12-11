@@ -29,6 +29,10 @@ class JobQueue:
                 error TEXT
             )""")
             connection.execute("CREATE INDEX IF NOT EXISTS jobs_state_created ON jobs(state, created_at)")
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(jobs)")}
+            for name, kind in (("remote_state_path", "TEXT"), ("log_path", "TEXT")):
+                if name not in columns:
+                    connection.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
             connection.execute("""CREATE TABLE IF NOT EXISTS reservations (
                 job_id TEXT NOT NULL REFERENCES jobs(job_id),
                 node_id TEXT NOT NULL,
@@ -98,6 +102,15 @@ class JobQueue:
             raise ValueError(f"Unknown job ID: {job_id}")
         return self._record(row)
 
+    def reservation(self, job_id):
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT node_id,gpu_indices_json FROM reservations WHERE job_id=?", (job_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return {"node_id": row["node_id"], "gpu_indices": json.loads(row["gpu_indices_json"])}
+
     def cancel(self, job_id):
         now = time.time()
         with self._connect() as connection:
@@ -119,6 +132,59 @@ class JobQueue:
         if original["state"] not in ("failed", "cancelled"):
             raise ValueError(f"Only failed or cancelled jobs can be retried, current state is {original['state']}")
         return self.submit(original["spec"], parent_job_id=job_id)
+
+    def start(self, job_id, node_id, worker_pid, state_path, log_path):
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                "UPDATE jobs SET state='running',assigned_node=?,worker_pid=?,remote_state_path=?,log_path=?,updated_at=? WHERE job_id=? AND state='queued' AND assigned_node=?",
+                (node_id, worker_pid, state_path, log_path, now, job_id, node_id),
+            )
+            row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if cursor.rowcount == 1:
+                connection.commit()
+            else:
+                connection.rollback()
+        if row is None:
+            raise ValueError(f"Unknown job ID: {job_id}")
+        if cursor.rowcount != 1:
+            raise ValueError(f"Job is not queued on node {node_id}")
+        return self._record(row)
+
+    def finish(self, job_id, state, error=None):
+        if state not in ("succeeded", "failed", "cancelled"):
+            raise ValueError(f"Invalid terminal job state: {state}")
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                "UPDATE jobs SET state=?,error=?,updated_at=? WHERE job_id=? AND state='running'",
+                (state, error, now, job_id),
+            )
+            if cursor.rowcount == 1:
+                connection.execute("DELETE FROM reservations WHERE job_id=?", (job_id,))
+            row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            connection.commit()
+        if row is None:
+            raise ValueError(f"Unknown job ID: {job_id}")
+        return self._record(row)
+
+    def fail_launch(self, job_id, error):
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                "UPDATE jobs SET state='failed',error=?,updated_at=? WHERE job_id=? AND state='queued' AND assigned_node IS NOT NULL",
+                (error, now, job_id),
+            )
+            if cursor.rowcount == 1:
+                connection.execute("DELETE FROM reservations WHERE job_id=?", (job_id,))
+            row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            connection.commit()
+        if row is None:
+            raise ValueError(f"Unknown job ID: {job_id}")
+        return self._record(row)
 
     def reserve_next(self, cluster):
         """Atomically assign the oldest feasible queued job and reserve its GPUs."""
