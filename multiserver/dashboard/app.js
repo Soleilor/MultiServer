@@ -115,11 +115,17 @@
     $('#cleanup-table').innerHTML=(plan?.candidates||[]).map(item=>`<tr><td class="primary-cell">${esc(item.path)}</td><td>${bytes(item.bytes)}</td><td class="secondary-cell">${esc(item.sha256)}</td><td>${esc(item.canonical_asset_ids.join(', '))}</td></tr>`).join('');
   }
   let projectRequest = 0;
+  let projectAssetPage = 0;
+  let projectAssetQuery = "";
+  const projectPageSize = 20;
   async function loadProject(loadIndex = false) {
     const request = ++projectRequest;
     const select = $('#project-select');
     const status = $('#project-status');
     status.textContent = '正在加载…';
+    $('#project-asset-prev').disabled = true;
+    $('#project-asset-next').disabled = true;
+    $('#project-asset-page').textContent = '';
     $('#project-jobs').replaceChildren();
     $('#project-assets').replaceChildren();
     try {
@@ -136,13 +142,20 @@
         return;
       }
       const params = new URLSearchParams({project_id: select.value, limit: '20'});
-      const [jobs, assets] = await Promise.all([api('/api/jobs?' + params), api('/api/assets?' + params)]);
+      const assetParams = new URLSearchParams(params);
+      assetParams.set('limit', String(projectPageSize + 1));
+      assetParams.set('offset', String(projectAssetPage * projectPageSize));
+      if (projectAssetQuery) assetParams.set('query', projectAssetQuery);
+      const [jobs, assets] = await Promise.all([api('/api/jobs?' + params), api('/api/assets?' + assetParams)]);
       if (request !== projectRequest) return;
-      status.textContent = '各显示最近 20 条记录';
+      status.textContent = '';
+      $('#project-asset-prev').disabled = projectAssetPage === 0;
+      $('#project-asset-next').disabled = assets.length <= projectPageSize;
+      $('#project-asset-page').textContent = '第 ' + (projectAssetPage + 1) + ' 页';
       $('#project-jobs').innerHTML = jobs.map(job =>
         `<div class="compact-item"><div><div class="compact-name">${esc(job.name)}</div><div class="compact-meta">${date(job.created_at)} · ${esc(job.spec.git_revision || '版本未登记')}</div></div>${pill(job.state)}</div>`
       ).join('') || '<div class="empty">暂无任务</div>';
-      $('#project-assets').innerHTML = assets.map(asset =>
+      $('#project-assets').innerHTML = assets.slice(0, projectPageSize).map(asset =>
         `<div class="compact-item"><div><div class="compact-name">${esc(asset.canonical_path.split('/').pop())}</div><div class="compact-meta">${esc(asset.asset_type)} · ${bytes(asset.size_bytes)}<br>${esc(asset.asset_id)}</div></div><span class="muted">${esc(asset.verification_status)}</span></div>`
       ).join('') || '<div class="empty">暂无归档资产</div>';
     } catch (error) {
@@ -170,7 +183,24 @@
   document.querySelectorAll('.nav-item').forEach(button=>button.addEventListener('click',()=>showPage(button.dataset.page)));
   document.querySelectorAll('[data-goto]').forEach(button=>button.addEventListener('click',()=>showPage(button.dataset.goto)));
   document.querySelectorAll('[data-action="new-job"]').forEach(button=>button.addEventListener('click',()=>$('#job-dialog').showModal()));
-  $('#project-select').addEventListener('change', () => loadProject());
+  $('#project-select').addEventListener('change', () => {
+    projectAssetPage = 0;
+    void loadProject();
+  });
+  $('#project-asset-form').addEventListener('submit', event => {
+    event.preventDefault();
+    projectAssetQuery = $('#project-asset-query').value.trim();
+    projectAssetPage = 0;
+    void loadProject();
+  });
+  $('#project-asset-prev').addEventListener('click', () => {
+    projectAssetPage -= 1;
+    void loadProject();
+  });
+  $('#project-asset-next').addEventListener('click', () => {
+    projectAssetPage += 1;
+    void loadProject();
+  });
   $('#disconnect').addEventListener('click',refreshAll);$('#refresh').addEventListener('click',refreshAll);
   $('#job-filters').addEventListener('click',event=>{const button=event.target.closest('[data-state]');if(!button)return;state.jobState=button.dataset.state;$('#job-filters').querySelectorAll('button').forEach(item=>item.classList.toggle('selected',item===button));renderJobs();});
   $('#jobs-table').addEventListener('click',async event=>{const button=event.target.closest('[data-job-action]');if(!button)return;try{if(button.dataset.jobAction==='logs'){const result=await api(`/api/jobs/${encodeURIComponent(button.dataset.job)}/logs`);openDetails('任务日志',result.content,'JOB LOG');}else{await api(`/api/jobs/${encodeURIComponent(button.dataset.job)}/cancel`,{method:'POST'},true);toast('已发送取消请求');await refreshAll();}}catch(error){toast(error.message,true);}});

@@ -92,9 +92,11 @@ class AssetRegistry:
             raise ValueError("Asset ID already exists with different content")
         return self._record(row)
 
-    def search(self, query=None, asset_type=None, project_id=None, pinned=None, limit=100, experiment_id=None):
+    def search(self, query=None, asset_type=None, project_id=None, pinned=None, limit=100, experiment_id=None, offset=0):
         if not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
+        if offset < 0:
+            raise ValueError("offset must be non-negative")
         conditions, values = [], []
         if query:
             like = "%" + query + "%"
@@ -115,8 +117,8 @@ class AssetRegistry:
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT * FROM assets" + where + " ORDER BY created_at DESC LIMIT ?",
-                values + [limit],
+                "SELECT * FROM assets" + where + " ORDER BY created_at DESC, asset_id LIMIT ? OFFSET ?",
+                values + [limit, offset],
             ).fetchall()
         return [self._record(row) for row in rows]
 

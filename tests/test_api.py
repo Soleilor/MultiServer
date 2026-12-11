@@ -112,6 +112,23 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(len({job["spec"]["sweep_id"] for job in result["jobs"]}), 1)
         self.assertEqual(result["jobs"][1]["spec"]["command"][-1], "2")
 
+    def test_project_asset_search_and_pagination(self):
+        registry = self.client.app.state.assets
+        for name, project in (("old.pt", "frb"), ("new.pt", "frb"), ("old.pt", "other")):
+            path = f"/archive/{project}/{name}"
+            registry.register({
+                "asset_type": "checkpoint", "canonical_path": path, "project_id": project,
+                "sha256": hashlib.sha256(path.encode()).hexdigest(), "size_bytes": 1,
+            })
+        params = {"project_id": "frb", "limit": 1}
+        first = self.client.get("/api/assets", params=params).json()
+        second = self.client.get("/api/assets", params={**params, "offset": 1}).json()
+        self.assertEqual(first[0]["canonical_path"], "/archive/frb/new.pt")
+        self.assertEqual(second[0]["canonical_path"], "/archive/frb/old.pt")
+        found = self.client.get("/api/assets", params={**params, "query": "old.pt"}).json()
+        self.assertEqual(found, second)
+        self.assertEqual(self.client.get("/api/assets?offset=-1").status_code, 422)
+
     def test_asset_registration_search_and_pin_need_no_login(self):
         payload = {
             "asset_type": "checkpoint",

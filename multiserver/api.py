@@ -141,11 +141,12 @@ def create_app(config_path=None, queue=None):
         pinned: Optional[bool] = None,
         limit: int = 100,
         experiment_id: Optional[str] = None,
+        offset: int = 0,
     ):
         try:
             return registry.search(
                 query=query, asset_type=asset_type, project_id=project_id,
-                pinned=pinned, limit=limit, experiment_id=experiment_id,
+                pinned=pinned, limit=limit, experiment_id=experiment_id, offset=offset,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
