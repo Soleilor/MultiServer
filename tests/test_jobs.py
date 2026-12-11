@@ -88,6 +88,15 @@ class JobQueueTests(unittest.TestCase):
         self.assertEqual(archived["artifact_run_id"], "job-" + job["job_id"])
         self.assertEqual(archived["artifact_error"], "network retry")
 
+    def test_artifact_archive_uses_exclusive_retryable_lease(self):
+        job = self.queue.submit({"name": "archive-lease", "outputs": ["metrics.json"]})
+        with self.queue._connect() as connection:
+            connection.execute("UPDATE jobs SET state='succeeded' WHERE job_id=?", (job["job_id"],))
+        self.assertTrue(self.queue.claim_artifact_archive(job["job_id"]))
+        self.assertFalse(self.queue.claim_artifact_archive(job["job_id"]))
+        self.queue.set_artifact_archive(job["job_id"], "failed", error="retry")
+        self.assertTrue(self.queue.claim_artifact_archive(job["job_id"]))
+
     def test_rejects_absolute_and_traversing_output_paths(self):
         for output in ("/tmp/result.pt", "../result.pt"):
             with self.assertRaisesRegex(ValueError, "safe relative path"):

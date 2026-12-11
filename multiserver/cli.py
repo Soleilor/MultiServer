@@ -97,7 +97,14 @@ def transfer(source, target, *, host=None, upload=False, resume=False, password=
     if resume:
         command += ["--partial", "--checksum"]
     if host is not None:
-        command += ["-e", "ssh -o ConnectTimeout=8"]
+        if password is None:
+            remote_shell = "ssh -o ConnectTimeout=8"
+        else:
+            sshpass = shutil.which("sshpass") or os.environ.get("MULTISERVER_SSHPASS_BIN")
+            if not sshpass:
+                raise RuntimeError("Password rsync requires the local sshpass executable")
+            remote_shell = shlex.join([sshpass, "-e", "ssh", "-o", "ConnectTimeout=8"])
+        command += ["-e", remote_shell]
         alias = identifier(host)
         if upload:
             target = f"{alias}:{shlex.quote(str(target))}"
@@ -115,7 +122,7 @@ def transfer(source, target, *, host=None, upload=False, resume=False, password=
         sshpass = shutil.which("sshpass") or environment.get("MULTISERVER_SSHPASS_BIN")
         if not sshpass:
             raise RuntimeError("Password rsync requires the local sshpass executable")
-        environment["RSYNC_RSH"] = shlex.join([sshpass, "-e", "ssh", "-o", "ConnectTimeout=8"])
+        environment["SSHPASS"] = password
         subprocess.run(args, check=True, stdout=sys.stderr, env=environment)
 
 
@@ -232,7 +239,11 @@ def refresh_job(config, queue, job, password=None):
     if job["state"] == "succeeded" and job["spec"].get("outputs"):
         if job.get("artifact_archive_status") != "uploaded":
             try:
-                job = archive_job_outputs(config, queue, job, password=password)
+                claimed = queue.claim_artifact_archive(job["job_id"])
+                if claimed:
+                    job = archive_job_outputs(config, queue, job, password=password, claimed=True)
+                else:
+                    job = queue.get(job["job_id"])
             except Exception as exc:
                 job = queue.set_artifact_archive(
                     job["job_id"], "failed", error=str(exc)
@@ -240,7 +251,7 @@ def refresh_job(config, queue, job, password=None):
     return job
 
 
-def archive_job_outputs(config, queue, job, password=None):
+def archive_job_outputs(config, queue, job, password=None, claimed=False):
     spec = job["spec"]
     outputs = spec.get("outputs", [])
     if not outputs:
@@ -250,6 +261,8 @@ def archive_job_outputs(config, queue, job, password=None):
     if not working_directory or not Path(working_directory).is_absolute():
         raise ValueError("Artifact upload requires an absolute working_directory")
     run_id = "job-" + job["job_id"]
+    if not claimed and not queue.claim_artifact_archive(job["job_id"]):
+        return queue.get(job["job_id"])
     queue.set_artifact_archive(job["job_id"], "uploading", run_id=run_id)
     with tempfile.TemporaryDirectory(prefix="multiserver-job-archive-") as directory:
         local_root = Path(directory)
