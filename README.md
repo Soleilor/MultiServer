@@ -66,6 +66,8 @@ CFG="$HOME/.config/multiserver/cluster.json"
 
 `schedule` 读取实时集群状态，按 GPU 型号与数量、空闲显存、CPU、可用内存、临时盘和节点限制选择节点，并在 SQLite 事务中预留 GPU。已被外部 GPU 进程占用或已由队列预留的 GPU 不会重复分配。SSH 后端无法阻止未登记进程在预留后启动，因此共享集群的严格隔离仍需管理员配置 Slurm/cgroup。
 
+CPU、内存和 scratch 需求也会在同一 SQLite 原子事务中累计预留，任务结束或取消后释放。调度时 CPU 可用量按节点逻辑核心减去系统 1 分钟 load 和本平台预留量估算，内存和磁盘用实时 available 值扣除平台预留。SSH 后端无法为外部程序做强隔离。
+
 任务 YAML 的执行字段使用参数数组，避免 shell 字符串拼接：
 
 ```yaml
@@ -84,6 +86,8 @@ resources:
 ```
 
 通过 `jobs run-next` 为一个可行任务预留资源并启动远程 worker。Worker 在服务器用户态独立运行，日志和状态保存在节点的 `worker_state_dir`，默认位于 `~/.local/state/multiserver/jobs`。用 `jobs status` 轮询状态、`jobs logs` 读取日志、`jobs cancel` 显式发送终止信号。
+
+持续自动调度可在持有集群 SSH 凭据的控制主机运行 `multiserver --config "$CFG" scheduler run`。Linux 用户服务模板见 `deploy/multiserver-scheduler.service`。同一控制主机需能用批处理 SSH 登录配置的 Worker 和存储端，否则对应工作会记录失败并在下一轮重试可运行任务。
 
 若配置 `outputs`，任务成功后 `jobs status`、`jobs list`、API 或 MCP 查询会按该相对路径清单从 Worker 拉回文件，逐一核对大小和 SHA-256，再发布到配置的中心存储并登记来源。归档失败会保留 `artifact_archive_status=failed` 和错误信息，后续状态查询会重试。没有 `outputs` 的任务不会自动归档文件。
 

@@ -41,10 +41,14 @@ class JobQueue:
                 job_id TEXT NOT NULL REFERENCES jobs(job_id),
                 node_id TEXT NOT NULL,
                 gpu_indices_json TEXT NOT NULL,
+                resources_json TEXT NOT NULL DEFAULT '{}',
                 created_at REAL NOT NULL,
                 PRIMARY KEY(job_id),
                 UNIQUE(node_id, gpu_indices_json, job_id)
             )""")
+            reservation_columns = {row["name"] for row in connection.execute("PRAGMA table_info(reservations)")}
+            if "resources_json" not in reservation_columns:
+                connection.execute("ALTER TABLE reservations ADD COLUMN resources_json TEXT NOT NULL DEFAULT '{}'")
 
     def _connect(self):
         connection = sqlite3.connect(str(self.database), timeout=30)
@@ -220,20 +224,25 @@ class JobQueue:
             ).fetchall()
             occupied = {}
             for reservation in connection.execute(
-                "SELECT node_id,gpu_indices_json FROM reservations"
+                "SELECT reservations.node_id,reservations.gpu_indices_json,jobs.spec_json "
+                "FROM reservations JOIN jobs USING(job_id)"
             ).fetchall():
-                occupied.setdefault(reservation["node_id"], set()).update(
-                    json.loads(reservation["gpu_indices_json"])
+                node_resources = occupied.setdefault(
+                    reservation["node_id"], {"gpus": set(), "cpu_count": 0, "ram_mib": 0, "scratch_gib": 0}
                 )
+                node_resources["gpus"].update(json.loads(reservation["gpu_indices_json"]))
+                request = json.loads(reservation["spec_json"]).get("resources", {})
+                for field in ("cpu_count", "ram_mib", "scratch_gib"):
+                    node_resources[field] += request.get(field, 0)
             for row in rows:
                 spec = json.loads(row["spec_json"])
                 selected = _select_node(spec, cluster, occupied)
                 if selected is None:
                     continue
-                node_id, gpu_indices = selected
+                node_id, gpu_indices, resource_request = selected
                 connection.execute(
-                    "INSERT INTO reservations(job_id,node_id,gpu_indices_json,created_at) VALUES(?,?,?,?)",
-                    (row["job_id"], node_id, json.dumps(gpu_indices), now),
+                    "INSERT INTO reservations(job_id,node_id,gpu_indices_json,resources_json,created_at) VALUES(?,?,?,?,?)",
+                    (row["job_id"], node_id, json.dumps(gpu_indices), json.dumps(resource_request), now),
                 )
                 connection.execute(
                     "UPDATE jobs SET assigned_node=?,updated_at=? WHERE job_id=? AND state='queued' AND assigned_node IS NULL",
@@ -244,6 +253,7 @@ class JobQueue:
                 ).fetchone()
                 result = self._record(result)
                 result["reserved_gpu_indices"] = gpu_indices
+                result["reserved_resources"] = resource_request
                 connection.commit()
                 return result
             connection.commit()
@@ -267,21 +277,37 @@ def _select_node(spec, cluster, occupied=None):
         ):
             continue
         memory = node.get("memory", {})
-        if requirements.get("cpu_count", 0) > node.get("cpu_count", 0):
+        reservations = occupied.get(node_id, {})
+        reserved_cpu = reservations.get("cpu_count", 0)
+        load = (node.get("load_average") or [0])[0] or 0
+        available_cpu = max(0, node.get("cpu_count", 0) - load - reserved_cpu)
+        if requirements.get("cpu_count", 0) > available_cpu:
             continue
-        if requirements.get("ram_mib", 0) * 1024 * 1024 > memory.get("MemAvailable", 0):
+        available_memory = max(
+            0,
+            memory.get("MemAvailable", 0) - reservations.get("ram_mib", 0) * 1024 * 1024,
+        )
+        if requirements.get("ram_mib", 0) * 1024 * 1024 > available_memory:
             continue
-        if requirements.get("scratch_gib", 0) * 1024 ** 3 > sum(
-            disk.get("available_bytes", 0) for disk in node.get("disks", [])
-        ):
+        available_scratch = max(
+            0,
+            sum(disk.get("available_bytes", 0) for disk in node.get("disks", []))
+            - reservations.get("scratch_gib", 0) * 1024 ** 3,
+        )
+        if requirements.get("scratch_gib", 0) * 1024 ** 3 > available_scratch:
             continue
         processes = {process.get("gpu_uuid") for process in node.get("gpu_processes", [])}
         free = [
             gpu for gpu in node.get("gpus", [])
             if gpu.get("uuid") not in processes
-            and gpu.get("index") not in occupied.get(node_id, set())
+            and gpu.get("index") not in reservations.get("gpus", set())
             and gpu.get("memory_total_mib", 0) - gpu.get("memory_used_mib", 0) >= min_memory
         ]
         if len(free) >= required_gpus:
-            return node_id, [gpu["index"] for gpu in free[:required_gpus]]
+            requested = {
+                "cpu_count": requirements.get("cpu_count", 0),
+                "ram_mib": requirements.get("ram_mib", 0),
+                "scratch_gib": requirements.get("scratch_gib", 0),
+            }
+            return node_id, [gpu["index"] for gpu in free[:required_gpus]], requested
     return None

@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 import getpass
 import yaml
@@ -182,6 +183,26 @@ def run_next_job(config, queue, password=None):
                 pass
         queue.fail_launch(job["job_id"], str(exc))
         raise
+
+
+def scheduler_loop(config, database, interval=20, password=None, stop_when_idle=False):
+    if interval < 1:
+        raise ValueError("scheduler interval must be at least one second")
+    queue = JobQueue(database)
+    while True:
+        for job in queue.list(limit=100):
+            if job["state"] == "running" or job["state"] == "succeeded":
+                refresh_job(config, queue, job, password=password)
+        try:
+            started = run_next_job(config, queue, password=password)
+            if started.get("state") == "running":
+                print(json.dumps({"event": "job_started", "job_id": started["job_id"], "node": started["assigned_node"]}), flush=True)
+                continue
+            if stop_when_idle:
+                return started
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(json.dumps({"event": "scheduler_error", "error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+        time.sleep(interval)
 
 
 def refresh_job(config, queue, job, password=None):
@@ -406,6 +427,11 @@ def parser():
     experiment_commands = experiments.add_subparsers(dest="experiments_command", required=True)
     compare = experiment_commands.add_parser("compare", help="compare configs and registered metrics")
     compare.add_argument("experiment_ids", nargs="+", metavar="EXPERIMENT_ID")
+    scheduler = commands.add_parser("scheduler", help="run the persistent job scheduler")
+    scheduler_commands = scheduler.add_subparsers(dest="scheduler_command", required=True)
+    scheduler_run = scheduler_commands.add_parser("run", help="continuously schedule feasible jobs")
+    scheduler_run.add_argument("--interval", type=int, default=20)
+    scheduler_run.add_argument("--once", action="store_true", help="run one scheduling pass and exit")
     storage = commands.add_parser("storage", help="audit and manage configured local caches")
     storage_commands = storage.add_subparsers(dest="storage_command", required=True)
     cleanup = storage_commands.add_parser("cleanup", help="preview or apply an exact cache cleanup manifest")
@@ -447,6 +473,11 @@ def main():
                 result = cleaner.apply(args.apply, confirmation)
         elif args.command == "experiments":
             result = compare_experiments(args.experiment_ids, config, queue, registry)
+        elif args.command == "scheduler":
+            result = scheduler_loop(
+                config, database, interval=args.interval, password=password,
+                stop_when_idle=args.once,
+            )
         elif args.command == "assets":
             if args.assets_command == "register":
                 if args.path.is_symlink():

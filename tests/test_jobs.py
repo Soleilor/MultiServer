@@ -2,6 +2,7 @@ import tempfile
 import unittest
 
 from multiserver.jobs import JobQueue
+from multiserver.cli import scheduler_loop
 
 
 class JobQueueTests(unittest.TestCase):
@@ -54,6 +55,27 @@ class JobQueueTests(unittest.TestCase):
         self.assertEqual(first["reserved_gpu_indices"], [1])
         self.assertIsNone(self.queue.reserve_next(cluster))
 
+    def test_reservation_accounts_for_cpu_memory_and_scratch_across_jobs(self):
+        cluster = {
+            "node-a": {
+                "status": "online", "cpu_count": 16, "load_average": [1, 1, 1],
+                "memory": {"MemAvailable": 24 * 1024 ** 3},
+                "disks": [{"available_bytes": 100 * 1024 ** 3}],
+                "gpus": [], "gpu_processes": [],
+            }
+        }
+        request = {"cpu_count": 8, "ram_mib": 12000, "scratch_gib": 60, "gpu_count": 0}
+        self.queue.submit({"name": "first", "resources": request})
+        self.queue.submit({"name": "second", "resources": request})
+        first = self.queue.reserve_next(cluster)
+        self.assertEqual(first["reserved_resources"]["cpu_count"], 8)
+        self.assertIsNone(self.queue.reserve_next(cluster))
+        self.queue.start(first["job_id"], "node-a", 123, "/tmp/state.json", "/tmp/log")
+        self.queue.finish(first["job_id"], "failed")
+        second = self.queue.reserve_next(cluster)
+        self.assertIsNotNone(second)
+        self.assertEqual(second["reserved_resources"]["scratch_gib"], 60)
+
     def test_job_schema_has_retriable_artifact_archive_state(self):
         job = self.queue.submit({
             "name": "archive-output", "working_directory": "/tmp",
@@ -73,6 +95,12 @@ class JobQueueTests(unittest.TestCase):
                     "name": "unsafe", "command": ["true"],
                     "working_directory": "/tmp", "outputs": [output],
                 })
+
+    def test_scheduler_once_returns_when_no_job_is_feasible(self):
+        result = scheduler_loop(
+            {"nodes": {}}, self.queue.database, interval=1, stop_when_idle=True
+        )
+        self.assertEqual(result["status"], "no_feasible_job")
 
 
 if __name__ == "__main__":
