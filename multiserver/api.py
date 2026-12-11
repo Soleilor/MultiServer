@@ -1,0 +1,138 @@
+"""Authenticated REST API for cluster telemetry and experiment jobs."""
+
+import hmac
+import json
+import os
+from pathlib import Path
+from typing import Optional
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel, Field
+
+from .cli import cluster_status, refresh_job, run_next_job
+from .jobs import JobQueue
+
+
+class JobSubmission(BaseModel):
+    name: str
+    command: list[str]
+    working_directory: str
+    env: dict[str, str] = Field(default_factory=dict)
+    resources: dict = Field(default_factory=dict)
+    project: Optional[str] = None
+    git_revision: Optional[str] = None
+    seed: Optional[int] = None
+    inputs: list[str] = Field(default_factory=list)
+    outputs: list[str] = Field(default_factory=list)
+    depends_on: list[str] = Field(default_factory=list)
+
+
+def create_app(config_path=None, queue=None):
+    path = Path(config_path or os.environ.get("MULTISERVER_CONFIG", ""))
+    if not str(path):
+        raise ValueError("MULTISERVER_CONFIG or config_path is required")
+    config = json.loads(path.read_text())
+    database = config.get(
+        "task_database",
+        os.environ.get("MULTISERVER_DATABASE", str(Path.home() / ".local/share/multiserver/jobs.sqlite3")),
+    )
+    job_queue = queue or JobQueue(database)
+    app = FastAPI(title="MultiServer API", version="0.1.0")
+    app.state.config = config
+    app.state.queue = job_queue
+
+    def authorize(required_scope):
+        def dependency(authorization=Header(default=None)):
+            expected = os.environ.get("MULTISERVER_{}_TOKEN".format(required_scope.upper()))
+            if not expected:
+                raise HTTPException(status_code=503, detail="API token is not configured")
+            scheme, _, token = (authorization or "").partition(" ")
+            if scheme.lower() != "bearer" or not hmac.compare_digest(token, expected):
+                raise HTTPException(status_code=401, detail="Invalid bearer token")
+        return dependency
+
+    read_access = authorize("read")
+    write_access = authorize("write")
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok"}
+
+    @app.get("/api/cluster", dependencies=[Depends(read_access)])
+    def get_cluster():
+        return cluster_status(config)
+
+    @app.get("/api/jobs", dependencies=[Depends(read_access)])
+    def list_jobs(state=None, limit=100):
+        try:
+            jobs = job_queue.list(state=state, limit=limit)
+            return [refresh_job(config, job_queue, job) for job in jobs]
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/jobs/{job_id}", dependencies=[Depends(read_access)])
+    def get_job(job_id):
+        try:
+            return refresh_job(config, job_queue, job_queue.get(job_id))
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/jobs", status_code=201, dependencies=[Depends(write_access)])
+    def submit_job(submission: JobSubmission):
+        values = submission.model_dump() if hasattr(submission, "model_dump") else submission.dict()
+        return job_queue.submit(values)
+
+    @app.post("/api/jobs/schedule", dependencies=[Depends(write_access)])
+    def schedule_job():
+        return job_queue.reserve_next(cluster_status(config))
+
+    @app.post("/api/jobs/run-next", dependencies=[Depends(write_access)])
+    def execute_next_job():
+        return run_next_job(config, job_queue)
+
+    @app.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(write_access)])
+    def cancel_job(job_id):
+        try:
+            job = job_queue.get(job_id)
+            if job["state"] == "running":
+                node = config["nodes"].get(job["assigned_node"])
+                if not node or not node.get("ssh_host"):
+                    raise HTTPException(status_code=409, detail="Assigned node is not configured")
+                from .cli import call_endpoint
+                return call_endpoint(
+                    node["ssh_host"], "cancel_job",
+                    state_path=job["remote_state_path"],
+                )
+            return job_queue.cancel(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.post("/api/jobs/{job_id}/retry", status_code=201, dependencies=[Depends(write_access)])
+    def retry_job(job_id):
+        try:
+            return job_queue.retry(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+    @app.get("/api/jobs/{job_id}/logs", dependencies=[Depends(read_access)])
+    def get_logs(job_id):
+        try:
+            job = job_queue.get(job_id)
+            node = config["nodes"].get(job["assigned_node"])
+            if not node or not job.get("log_path"):
+                raise HTTPException(status_code=409, detail="Job has no remote log")
+            from .cli import call_endpoint
+            return call_endpoint(node["ssh_host"], "job_logs", log_path=job["log_path"])
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    return app
+
+
+def main():
+    import uvicorn
+    uvicorn.run("multiserver.api:app", host=os.environ.get("MULTISERVER_API_HOST", "127.0.0.1"),
+                port=int(os.environ.get("MULTISERVER_API_PORT", "8765")))
+
+
+app = create_app() if os.environ.get("MULTISERVER_CONFIG") else FastAPI(title="MultiServer API")

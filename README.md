@@ -96,4 +96,17 @@ resources:
 
 为每次实验使用全局唯一的 run ID。发布端按清单把文件写入存储端暂存目录，逐个核对 SHA-256 后原子发布到 `runs/<run-id>/`。同一计算节点上重新执行相同的发布命令即可复用暂存文件。已发布的相同清单可以重复验证，冲突清单会报错。如果进程被强制终止并留下本机锁目录，确认该 run 已无发布进程后可用 `rmdir` 移除空锁目录，再重试。归档成功后，可将权重路径及 `verify` 返回的校验值登记为资产，供以后按版本拉取。
 
-v0.1 由使用者手动选择节点并启动实验，清理与独立备份由使用者管理。首次迁移历史文件前，应盘点活跃任务依赖和唯一副本。
+历史数据清理与独立备份仍由使用者管理。首次迁移历史文件前，应盘点活跃任务依赖和唯一副本。
+
+## REST API
+
+API 使用单独的只读和写入 Bearer Token。令牌从环境变量读取，不放在配置文件或仓库。默认只监听本机回环地址：
+
+```bash
+export MULTISERVER_CONFIG="$HOME/.config/multiserver/cluster.json"
+export MULTISERVER_READ_TOKEN="<read-token>"
+export MULTISERVER_WRITE_TOKEN="<write-token>"
+multiserver-api
+```
+
+提供 `/api/cluster`、`/api/jobs`、任务状态、提交、取消、重试、日志、资源预留和执行接口。公开的 `/api/health` 只报告服务可用性。写入操作需要写令牌，查询操作需要读令牌。绑定外部接口前应由部署环境提供 TLS 和令牌保管。
