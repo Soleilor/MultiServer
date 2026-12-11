@@ -1,0 +1,108 @@
+(() => {
+  const $ = (selector) => document.querySelector(selector);
+  const state = { page: 'overview', jobs: [], assets: [], nodes: {}, jobState: '', busy: false };
+  const readToken = sessionStorage.getItem('multiserver.read') || '';
+  const writeToken = sessionStorage.getItem('multiserver.write') || '';
+  const esc = (value) => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+  const bytes = (value) => {
+    if (value == null) return '—';
+    const units = ['B', 'GB', 'TB']; let amount = Number(value), unit = 0;
+    while (amount >= 1000 && unit < units.length - 1) { amount /= 1000; unit++; }
+    return amount.toFixed(unit ? 1 : 0) + ' ' + units[unit];
+  };
+  const date = (value) => value ? new Date(Number(value) * 1000).toLocaleString('zh-CN', {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}) : '—';
+  const statusLabel = {online:'在线',offline:'离线',queued:'排队中',running:'运行中',succeeded:'已完成',failed:'失败',cancelled:'已取消',orphaned:'需检查'};
+  const pill = (status) => `<span class="status-pill ${esc(status)}">${esc(statusLabel[status] || status || '未知')}</span>`;
+  async function api(path, options = {}, write = false) {
+    const token = write ? sessionStorage.getItem('multiserver.write') : sessionStorage.getItem('multiserver.read');
+    if (!token) throw new Error(write ? '请先填写写入令牌' : '请先填写只读令牌');
+    const response = await fetch(path, { ...options, headers: { ...(options.body ? {'Content-Type':'application/json'} : {}), Authorization: `Bearer ${token}`, ...(options.headers || {}) } });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.detail || `请求失败 (${response.status})`);
+    return body;
+  }
+  function toast(message, error = false) {
+    const node = $('#toast'); node.textContent = message; node.classList.toggle('error-toast', error); node.classList.remove('hidden');
+    clearTimeout(toast.timer); toast.timer = setTimeout(() => node.classList.add('hidden'), 3200);
+  }
+  function memoryPercent(memory) {
+    const total = memory?.MemTotal || 0, available = memory?.MemAvailable || 0;
+    return total ? Math.max(0, Math.min(100, Math.round((total - available) / total * 100))) : 0;
+  }
+  function nodeCard(id, node) {
+    const gpus = node.gpus || [], used = gpus.filter(g => g.memory_used_mib > 0).length;
+    const mem = memoryPercent(node.memory);
+    const disks = node.disks || [];
+    return `<article class="cluster-card"><div class="cluster-card-head"><div><h2>服务器 ${esc(id)}</h2><div class="cluster-host">${esc(node.hostname || '连接失败')}</div></div>${pill(node.status)}</div><div class="cluster-summary"><div class="mini-stat"><span>CPU / 负载</span><strong>${esc(node.cpu_count ?? '—')} / ${esc(node.load_average?.[0]?.toFixed?.(1) ?? '—')}</strong></div><div class="mini-stat"><span>内存已用</span><strong>${mem}%</strong><div class="progress"><i style="width:${mem}%"></i></div></div><div class="mini-stat"><span>GPU</span><strong>${gpus.length} 张 / ${used} 忙</strong></div></div><div class="gpu-list">${gpus.length ? gpus.map(g => `<div class="gpu-row"><span class="gpu-index">${esc(g.index)}</span><div><div class="gpu-name">${esc(g.name)} <span class="muted">${esc(g.utilization_percent ?? 0)}%</span></div><div class="progress"><i style="width:${Math.max(0,Math.min(100,Number(g.utilization_percent)||0))}%"></i></div></div><span class="gpu-memory">${esc(g.memory_used_mib ?? '—')}/${esc(g.memory_total_mib ?? '—')} MiB</span></div>`).join('') : '<div class="muted">没有 GPU 数据</div>'}</div><div class="disk-list">${disks.map(d => {const pct=d.capacity_bytes?Math.round((1-d.available_bytes/d.capacity_bytes)*100):0;return `<div class="disk-row"><span>${esc(d.path)}</span><div class="progress"><i style="width:${pct}%;background:${pct>95?'#c95e52':''}"></i></div><span>${bytes(d.available_bytes)} 可用</span></div>`}).join('')}</div></article>`;
+  }
+  function renderCluster() {
+    const entries = Object.entries(state.nodes);
+    $('#cluster-count').textContent = `${entries.filter(([,n]) => n.status === 'online').length} / ${entries.length} 在线`;
+    $('#cluster-grid').innerHTML = entries.map(([id,node]) => nodeCard(id,node)).join('') || '<div class="panel empty">暂无服务器数据</div>';
+    $('#overview-nodes').innerHTML = entries.map(([id,n]) => {
+      const avg = n.gpus?.length ? Math.round(n.gpus.reduce((sum,g)=>sum+(Number(g.utilization_percent)||0),0)/n.gpus.length) : null;
+      const disk = n.disks?.find(d => d.path.startsWith('/home'));
+      return `<div class="node-row"><div><div class="node-title">服务器 ${esc(id)}</div><div class="node-host">${esc(n.hostname || '—')}</div></div><div class="node-gpu">${n.gpus?.length || 0} GPU <small>平均利用率 ${avg == null ? '—' : avg + '%'}</small></div><div class="node-resource">${disk ? `${bytes(disk.available_bytes)} 可用` : '磁盘 —'}<small class="muted">内存 ${memoryPercent(n.memory)}% 已用</small></div>${pill(n.status)}</div>`;
+    }).join('') || '<div class="empty">暂无节点数据</div>';
+  }
+  function renderJobs() {
+    const jobs = state.jobState ? state.jobs.filter(job => job.state === state.jobState) : state.jobs;
+    $('#job-total').textContent = `${jobs.length} 条任务`;
+    $('#jobs-empty').classList.toggle('hidden', jobs.length > 0);
+    $('#jobs-table').innerHTML = jobs.map(job => {
+      const resources = job.spec?.resources || {};
+      return `<tr><td><div class="primary-cell">${esc(job.name)}</div><div class="secondary-cell">${esc(job.job_id)}</div></td><td>${esc(job.spec?.project || '—')}<div class="secondary-cell">${esc(job.spec?.git_revision || '未记录')}</div></td><td>${esc(job.assigned_node || '待分配')}</td><td>${esc(resources.gpu_count ?? 0)} GPU · ${esc(resources.cpu_count ?? '—')} CPU</td><td>${pill(job.state)}</td><td>${date(job.created_at)}</td><td><div class="row-actions"><button class="small-button" data-job="${esc(job.job_id)}" data-job-action="logs">日志</button>${job.state==='queued'||job.state==='running'?`<button class="small-button" data-job="${esc(job.job_id)}" data-job-action="cancel">取消</button>`:''}</div></td></tr>`;
+    }).join('');
+    $('#overview-jobs').innerHTML = state.jobs.slice(0,5).map(job => `<div class="compact-item"><div><div class="compact-name">${esc(job.name)}</div><div class="compact-meta">${esc(job.assigned_node || '待分配')} · ${date(job.created_at)}</div></div>${pill(job.state)}</div>`).join('') || '<div class="empty">暂无任务</div>';
+  }
+  function renderAssets() {
+    const query = $('#asset-search').value.trim().toLowerCase();
+    const type = $('#asset-type').value;
+    const pinnedOnly = $('#pinned-only').checked;
+    const assets = state.assets.filter(a => (!type || a.asset_type===type) && (!pinnedOnly || a.pinned) && (!query || `${a.asset_id} ${a.canonical_path} ${a.experiment_id} ${a.sha256}`.toLowerCase().includes(query)));
+    $('#asset-total').textContent = `${assets.length} 项`;
+    $('#assets-empty').classList.toggle('hidden', assets.length > 0);
+    $('#assets-table').innerHTML = assets.map(a => `<tr><td><div class="primary-cell">${esc(a.asset_type)}</div><div class="secondary-cell">${esc(a.canonical_path)}</div><div class="secondary-cell">${esc(a.sha256)}</div></td><td>${esc(a.project_id || '—')}<div class="secondary-cell">${esc(a.experiment_id || '—')}</div></td><td>${bytes(a.size_bytes)}</td><td>${esc(a.verification_status)}</td><td>${esc(a.backup_status)}</td><td>${esc(a.retention_class)} ${a.pinned?'· 已固定':''}</td><td><button class="small-button" data-asset="${esc(a.asset_id)}" data-pinned="${a.pinned?'true':'false'}">${a.pinned?'取消固定':'固定'}</button></td></tr>`).join('');
+    $('#overview-assets').innerHTML = state.assets.slice(0,5).map(a => `<div class="compact-item"><div><div class="compact-name">${esc(a.asset_type)} · ${esc(a.project_id || '未分类')}</div><div class="compact-meta">${bytes(a.size_bytes)} · ${esc(a.verification_status)}</div></div>${a.pinned?'<span class="subtle-chip">已固定</span>':''}</div>`).join('') || '<div class="empty">暂无登记资产</div>';
+  }
+  function renderMetrics() {
+    const nodes = Object.values(state.nodes), online = nodes.filter(n=>n.status==='online').length;
+    const gpus = nodes.flatMap(n=>n.gpus||[]), jobs = state.jobs;
+    const metrics = [
+      ['服务器在线', `${online}/${nodes.length}`, '节点'],
+      ['GPU 资源', `${gpus.filter(g=>(Number(g.memory_used_mib)||0)===0).length}`, `可用 / 共 ${gpus.length} 张`],
+      ['运行任务', `${jobs.filter(j=>j.state==='running').length}`, `队列中 ${jobs.filter(j=>j.state==='queued').length} 项`],
+      ['已登记资产', `${state.assets.length}`, `${state.assets.filter(a=>a.pinned).length} 项已固定`]
+    ];
+    $('#metrics').innerHTML = metrics.map(([label,value,foot])=>`<div class="metric"><div class="metric-label">${label}</div><div class="metric-main"><span class="metric-value">${value}</span><span class="metric-unit">${label==='服务器在线'?'节点':''}</span></div><div class="metric-foot">${foot}</div></div>`).join('');
+  }
+  async function refreshAll() {
+    if (state.busy) return; state.busy = true;
+    try {
+      const [nodes,jobs,assets] = await Promise.all([api('/api/cluster'),api('/api/jobs?limit=100'),api('/api/assets?limit=100')]);
+      state.nodes=nodes;state.jobs=jobs;state.assets=assets;
+      renderCluster();renderJobs();renderAssets();renderMetrics();
+      $('#last-updated').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+    } catch (error) { toast(error.message,true); if (error.message.includes('401')) disconnect(); }
+    finally { state.busy=false; }
+  }
+  function disconnect() { sessionStorage.removeItem('multiserver.read');sessionStorage.removeItem('multiserver.write');$('#app').classList.add('hidden');$('#login').classList.remove('hidden'); }
+  function showPage(page) { state.page=page;document.querySelectorAll('.page').forEach(el=>el.classList.toggle('hidden',el.id!==`page-${page}`));document.querySelectorAll('.nav-item').forEach(el=>el.classList.toggle('active',el.dataset.page===page));$('#page-crumb').textContent={overview:'总览',cluster:'计算节点',jobs:'实验任务',assets:'研究资产'}[page];history.replaceState(null,'','#'+page); }
+  function openDetails(title,body,eyebrow='DETAILS') { $('#detail-title').textContent=title;$('#detail-eyebrow').textContent=eyebrow;$('#detail-body').textContent=typeof body==='string'?body:JSON.stringify(body,null,2);$('#detail-dialog').showModal(); }
+  $('#login-form').addEventListener('submit',async event=>{event.preventDefault();sessionStorage.setItem('multiserver.read',$('#read-token').value);sessionStorage.setItem('multiserver.write',$('#write-token').value);try{await api('/api/cluster');$('#login').classList.add('hidden');$('#app').classList.remove('hidden');await refreshAll();}catch(error){toast(error.message,true);}});
+  if(readToken){$('#read-token').value=readToken;$('#write-token').value=writeToken;$('#login-form').requestSubmit();}
+  document.querySelectorAll('.nav-item').forEach(button=>button.addEventListener('click',()=>showPage(button.dataset.page)));
+  document.querySelectorAll('[data-goto]').forEach(button=>button.addEventListener('click',()=>showPage(button.dataset.goto)));
+  document.querySelectorAll('[data-action="new-job"]').forEach(button=>button.addEventListener('click',()=>$('#job-dialog').showModal()));
+  $('#disconnect').addEventListener('click',disconnect);$('#refresh').addEventListener('click',refreshAll);
+  $('#job-filters').addEventListener('click',event=>{const button=event.target.closest('[data-state]');if(!button)return;state.jobState=button.dataset.state;$('#job-filters').querySelectorAll('button').forEach(item=>item.classList.toggle('selected',item===button));renderJobs();});
+  $('#jobs-table').addEventListener('click',async event=>{const button=event.target.closest('[data-job-action]');if(!button)return;try{if(button.dataset.jobAction==='logs'){const result=await api(`/api/jobs/${encodeURIComponent(button.dataset.job)}/logs`);openDetails('任务日志',result.content,'JOB LOG');}else{await api(`/api/jobs/${encodeURIComponent(button.dataset.job)}/cancel`,{method:'POST'},true);toast('已发送取消请求');await refreshAll();}}catch(error){toast(error.message,true);}});
+  $('#assets-table').addEventListener('click',async event=>{const button=event.target.closest('[data-asset]');if(!button)return;try{const pinned=button.dataset.pinned!=='true';await api(`/api/assets/${encodeURIComponent(button.dataset.asset)}/pin?pinned=${pinned}`,{method:'POST'},true);await refreshAll();toast(pinned?'资产已固定':'已取消固定');}catch(error){toast(error.message,true);}});
+  $('#asset-search').addEventListener('input',renderAssets);$('#asset-type').addEventListener('change',renderAssets);$('#pinned-only').addEventListener('change',renderAssets);
+  $('#run-next').addEventListener('click',async()=>{try{const result=await api('/api/jobs/run-next',{method:'POST'},true);toast(result.status==='no_feasible_job'?'没有可运行的任务':`任务已在节点 ${result.assigned_node} 启动`);await refreshAll();}catch(error){toast(error.message,true);}});
+  $('#job-form').addEventListener('submit',async event=>{event.preventDefault();const form=new FormData(event.currentTarget);let command;try{command=JSON.parse(form.get('command'));if(!Array.isArray(command)||!command.every(x=>typeof x==='string'))throw new Error('命令必须是字符串数组');}catch(error){$('#form-error').textContent=error.message;return;}const resources={gpu_count:Number(form.get('gpu_count')),cpu_count:Number(form.get('cpu_count')),ram_mib:Number(form.get('ram_mib'))};if(form.get('gpu_type'))resources.gpu_type=form.get('gpu_type');const body={name:form.get('name'),working_directory:form.get('working_directory'),command,resources,project:form.get('project')||null};try{await api('/api/jobs',{method:'POST',body:JSON.stringify(body)},true);$('#job-dialog').close();event.currentTarget.reset();toast('任务已加入队列');showPage('jobs');await refreshAll();}catch(error){$('#form-error').textContent=error.message;}});
+  $('#close-detail').addEventListener('click',()=>$('#detail-dialog').close());
+  window.addEventListener('hashchange',()=>{const page=location.hash.slice(1);if(['overview','cluster','jobs','assets'].includes(page))showPage(page);});
+  if(location.hash) {const page=location.hash.slice(1);if(['overview','cluster','jobs','assets'].includes(page))showPage(page);}
+  setInterval(()=>{if(!$('#app').classList.contains('hidden'))refreshAll();},15000);
+})();

@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .cli import cluster_status, refresh_job, run_next_job
@@ -59,6 +61,12 @@ def create_app(config_path=None, queue=None):
     app.state.config = config
     app.state.queue = job_queue
     app.state.assets = registry
+    dashboard = Path(__file__).with_name("dashboard")
+    app.mount("/dashboard", StaticFiles(directory=dashboard), name="dashboard")
+
+    @app.get("/")
+    def dashboard_home():
+        return FileResponse(dashboard / "index.html")
 
     def authorize(required_scope):
         def dependency(authorization=Header(default=None)):
