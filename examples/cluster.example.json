@@ -1,0 +1,17 @@
+{
+  "nodes": {
+    "storage": {"ssh_host": "lab-storage", "audit_paths": ["/srv/research"]},
+    "worker-a": {
+      "ssh_host": "lab-worker-a",
+      "audit_paths": ["/srv/scratch"],
+      "usage_paths": ["/srv/scratch/experiments"]
+    }
+  },
+  "storage": {"ssh_host": "lab-storage", "root": "/srv/research/multiserver"},
+  "assets": {
+    "dataset-v1": {
+      "path": "/srv/research/assets/dataset-v1.tar",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  }
+}
