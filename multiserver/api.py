@@ -4,7 +4,7 @@ import hmac
 import json
 import os
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
@@ -119,7 +119,7 @@ def create_app(config_path=None, queue=None):
             raise HTTPException(status_code=409, detail=str(exc))
 
     @app.get("/api/jobs", dependencies=[Depends(read_access)])
-    def list_jobs(state=None, limit=100):
+    def list_jobs(state: Optional[str] = None, limit: int = 100):
         try:
             jobs = job_queue.list(state=state, limit=limit)
             return [refresh_job(config, job_queue, job, password=ssh_password) for job in jobs]
@@ -127,16 +127,26 @@ def create_app(config_path=None, queue=None):
             raise HTTPException(status_code=422, detail=str(exc))
 
     @app.get("/api/experiments/compare", dependencies=[Depends(read_access)])
-    def compare_recorded_experiments(experiment_ids: list[str]):
+    def compare_recorded_experiments(experiment_ids: List[str]):
         try:
             return compare_experiments(experiment_ids, config, job_queue, registry, password=ssh_password)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
     @app.get("/api/assets", dependencies=[Depends(read_access)])
-    def search_assets(query=None, asset_type=None, project_id=None, pinned=None, limit=100):
+    def search_assets(
+        query: Optional[str] = None,
+        asset_type: Optional[str] = None,
+        project_id: Optional[str] = None,
+        pinned: Optional[bool] = None,
+        limit: int = 100,
+        experiment_id: Optional[str] = None,
+    ):
         try:
-            return registry.search(query, asset_type, project_id, pinned, limit)
+            return registry.search(
+                query=query, asset_type=asset_type, project_id=project_id,
+                pinned=pinned, limit=limit, experiment_id=experiment_id,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
