@@ -6,7 +6,7 @@ from pathlib import Path
 METRIC_FILENAME_HINTS = ("metric", "eval", "score", "summary", "result")
 
 
-def compare_experiments(experiment_ids, config, queue, assets):
+def compare_experiments(experiment_ids, config, queue, assets, password=None):
     if len(experiment_ids) < 2:
         raise ValueError("Provide at least two experiment or job IDs")
     experiments = []
@@ -32,7 +32,7 @@ def compare_experiments(experiment_ids, config, queue, assets):
             "configuration": spec,
             "assets": records,
         }
-        metrics, failures = _read_metrics(experiment_id, records, config)
+        metrics, failures = _read_metrics(experiment_id, records, config, password=password)
         detail["metrics"] = metrics
         detail["metric_read_errors"] = failures
         experiments.append(detail)
@@ -42,7 +42,7 @@ def compare_experiments(experiment_ids, config, queue, assets):
     return {"experiments": experiments, "metric_columns": keys, "metric_table": table}
 
 
-def _read_metrics(experiment_id, records, config):
+def _read_metrics(experiment_id, records, config, password=None):
     metrics, failures = {}, []
     storage = config.get("storage", {})
     root_value = storage.get("root")
@@ -61,6 +61,7 @@ def _read_metrics(experiment_id, records, config):
             content = call_endpoint(
                 host, "read_json_asset", root=str(Path(root_value)),
                 relative_path=relative, max_bytes=2 * 1024 * 1024,
+                password=password,
             )
             values = content.get("metrics", content) if isinstance(content, dict) else {}
             for key, value in values.items():

@@ -74,6 +74,7 @@ def create_app(config_path=None, queue=None):
     app.state.queue = job_queue
     app.state.assets = registry
     app.state.cleanup = cleanup
+    ssh_password = os.environ.get("MULTISERVER_SSH_PASSWORD")
     dashboard = Path(__file__).with_name("dashboard")
     app.mount("/dashboard", StaticFiles(directory=dashboard), name="dashboard")
 
@@ -100,7 +101,7 @@ def create_app(config_path=None, queue=None):
 
     @app.get("/api/cluster", dependencies=[Depends(read_access)])
     def get_cluster():
-        return cluster_status(config)
+        return cluster_status(config, password=ssh_password)
 
     @app.post("/api/storage/cleanup/preview", dependencies=[Depends(write_access)])
     def preview_storage_cleanup():
@@ -121,14 +122,14 @@ def create_app(config_path=None, queue=None):
     def list_jobs(state=None, limit=100):
         try:
             jobs = job_queue.list(state=state, limit=limit)
-            return [refresh_job(config, job_queue, job) for job in jobs]
+            return [refresh_job(config, job_queue, job, password=ssh_password) for job in jobs]
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
     @app.get("/api/experiments/compare", dependencies=[Depends(read_access)])
     def compare_recorded_experiments(experiment_ids: list[str]):
         try:
-            return compare_experiments(experiment_ids, config, job_queue, registry)
+            return compare_experiments(experiment_ids, config, job_queue, registry, password=ssh_password)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
@@ -164,7 +165,7 @@ def create_app(config_path=None, queue=None):
     @app.get("/api/jobs/{job_id}", dependencies=[Depends(read_access)])
     def get_job(job_id):
         try:
-            return refresh_job(config, job_queue, job_queue.get(job_id))
+            return refresh_job(config, job_queue, job_queue.get(job_id), password=ssh_password)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -179,7 +180,7 @@ def create_app(config_path=None, queue=None):
 
     @app.post("/api/jobs/run-next", dependencies=[Depends(write_access)])
     def execute_next_job():
-        return run_next_job(config, job_queue)
+        return run_next_job(config, job_queue, password=ssh_password)
 
     @app.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(write_access)])
     def cancel_job(job_id):
@@ -192,6 +193,7 @@ def create_app(config_path=None, queue=None):
                 from .cli import call_endpoint
                 return call_endpoint(
                     node["ssh_host"], "cancel_job",
+                    password=ssh_password,
                     state_path=job["remote_state_path"],
                 )
             return job_queue.cancel(job_id)
@@ -213,7 +215,10 @@ def create_app(config_path=None, queue=None):
             if not node or not job.get("log_path"):
                 raise HTTPException(status_code=409, detail="Job has no remote log")
             from .cli import call_endpoint
-            return call_endpoint(node["ssh_host"], "job_logs", log_path=job["log_path"])
+            return call_endpoint(
+                node["ssh_host"], "job_logs", password=ssh_password,
+                log_path=job["log_path"],
+            )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 

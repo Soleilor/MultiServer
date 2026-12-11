@@ -35,6 +35,7 @@ class Gateway:
         if not config_path:
             raise ValueError("Set MULTISERVER_CONFIG to a private cluster configuration")
         self.config = json.loads(Path(config_path).read_text())
+        self.password = os.environ.get("MULTISERVER_SSH_PASSWORD")
         database = self.config.get("task_database", str(Path.home() / ".local/share/multiserver/jobs.sqlite3"))
         self.jobs = JobQueue(database)
         self.assets = AssetRegistry(database)
@@ -46,7 +47,7 @@ class Gateway:
 
     def call(self, name, arguments):
         if name == "get_cluster_status":
-            return cluster_status(self.config)
+            return cluster_status(self.config, password=self.password)
         if name == "search_assets":
             return self.assets.search(
                 query=arguments.get("query"), asset_type=arguments.get("asset_type"),
@@ -65,7 +66,7 @@ class Gateway:
             project = arguments.get("project_id")
             state = arguments.get("state")
             jobs = [
-                refresh_job(self.config, self.jobs, job)
+                refresh_job(self.config, self.jobs, job, password=self.password)
                 for job in self.jobs.list(state=state, limit=arguments.get("limit", 100))
             ]
             return [job for job in jobs if (not query or query in job["name"].lower())
@@ -80,9 +81,15 @@ class Gateway:
                 raise ValueError("Experiment has no remote log yet")
             node = self.config["nodes"][job["assigned_node"]]
             from .cli import call_endpoint
-            return call_endpoint(node["ssh_host"], "job_logs", log_path=job["log_path"])
+            return call_endpoint(
+                node["ssh_host"], "job_logs", password=self.password,
+                log_path=job["log_path"],
+            )
         if name == "compare_experiments":
-            return compare_experiments(arguments["experiment_ids"], self.config, self.jobs, self.assets)
+            return compare_experiments(
+                arguments["experiment_ids"], self.config, self.jobs, self.assets,
+                password=self.password,
+            )
         if name == "archive_experiment":
             return publish(
                 self.config, arguments["run_id"], Path(arguments["source"]),
@@ -98,13 +105,16 @@ class Gateway:
                 raise ValueError("Configure managed_cache_roots before applying cache cleanup")
             return self.cleanup.apply(arguments["plan_id"], arguments["confirmation"])
         if name == "run_next_experiment":
-            return run_next_job(self.config, self.jobs)
+            return run_next_job(self.config, self.jobs, password=self.password)
         if name == "cancel_experiment":
             job = self.jobs.get(arguments["job_id"])
             if job["state"] == "running":
                 node = self.config["nodes"][job["assigned_node"]]
                 from .cli import call_endpoint
-                return call_endpoint(node["ssh_host"], "cancel_job", state_path=job["remote_state_path"])
+                return call_endpoint(
+                    node["ssh_host"], "cancel_job", password=self.password,
+                    state_path=job["remote_state_path"],
+                )
             return self.jobs.cancel(arguments["job_id"])
         raise ValueError("Unknown MCP tool: " + name)
 
