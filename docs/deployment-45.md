@@ -10,8 +10,9 @@ Deployment snapshot: 2026-12-11.
 - Python environment: `/home/Liq/.local/share/multiserver/venv`.
 - SSH aliases and host keys for all six workers live in `~/.ssh/config` and `~/.ssh/known_hosts` on node 45. Host keys for 36, 37 and 213 were copied only after matching the control Mac's already-trusted fingerprints. Password authentication is used when key authentication is unavailable.
 - `sshpass` 1.06 is unpacked in user space at `~/.local/opt/sshpass-1.06/root/usr/bin/sshpass` because `liq` has no sudo access.
+- Mihomo v1.19.34 runs as a user-space tmux service. Its private config was migrated from the local Clash Verge profile to `~/.config/mihomo/config.yaml` with mode 0600. The mixed HTTP/SOCKS port is bound to `10.10.0.45:17890` for cluster-side outbound access. No external controller is enabled.
 
-The user systemd manager reports `Linger=no`, and `liq` is not a sudoer. The user systemd units are disabled. The persistent services run in tmux sessions `api` and `scheduler`; `deploy/multiserver-start-tmux.sh` starts them and is installed as an `@reboot` entry in `liq`'s crontab. The server has an active cron daemon. To inspect the sessions, run `tmux -L multiserver ls`. Logs are under `~/.local/share/multiserver/logs/`.
+The user systemd manager reports `Linger=no`, and `liq` is not a sudoer. The user systemd units are disabled. The persistent services run in tmux sessions `api`, `scheduler`, and `mihomo`; `deploy/multiserver-start-tmux.sh` starts them and is installed as an `@reboot` entry in `liq`'s crontab. The server has an active cron daemon. To inspect the sessions, run `tmux -L multiserver ls`. Logs are under `~/.local/share/multiserver/logs/`.
 
 The Dashboard URL is `http://10.10.0.45:8766/`. The Dashboard and REST API do not require account login or bearer tokens. Any client that can reach this address can submit, run and cancel jobs, and can access the API operations available to the cluster. The API health endpoint and cluster query returned all six configured nodes online. A smoke experiment submitted through the API was assigned to node 37 and completed successfully.
 
