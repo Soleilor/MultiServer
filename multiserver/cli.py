@@ -147,6 +147,29 @@ def audit(config, password=None):
         return dict(pool.map(inspect, config["nodes"].items()))
 
 
+def worker_cache_inventory(config, password=None):
+    days = int(config.get("cleanup_retention_days", 30))
+    if days < 1:
+        raise ValueError("cleanup retention_days must be at least one")
+    scanned_at = time.time()
+
+    def inspect(item):
+        node_id, node = item
+        root = node.get("worker_asset_cache", "~/.cache/multiserver/assets")
+        try:
+            report = call_endpoint(
+                node.get("ssh_host"), "cache_inventory", password=password,
+                root=root, cutoff=scanned_at - days * 86400,
+            )
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            report = {"root": root, "status": "error", "error_type": type(exc).__name__}
+        return node_id, report
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        nodes = dict(pool.map(inspect, config["nodes"].items()))
+    return {"scanned_at": scanned_at, "retention_days": days, "nodes": nodes}
+
+
 def cluster_status(config, password=None):
     def inspect(item):
         node_id, node = item
@@ -708,6 +731,7 @@ def parser():
     scheduler_run.add_argument("--once", action="store_true", help="run one scheduling pass and exit")
     storage = commands.add_parser("storage", help="audit and manage configured local caches")
     storage_commands = storage.add_subparsers(dest="storage_command", required=True)
+    storage_commands.add_parser("cache-inventory", help="report worker cache usage and file age")
     cleanup = storage_commands.add_parser("cleanup", help="preview or apply an exact cache cleanup manifest")
     cleanup_mode = cleanup.add_mutually_exclusive_group(required=True)
     cleanup_mode.add_argument("--dry-run", action="store_true")
@@ -735,7 +759,9 @@ def main():
         database = config.get("task_database", str(Path.home() / ".local" / "share" / "multiserver" / "jobs.sqlite3"))
         queue = JobQueue(database)
         registry = AssetRegistry(database)
-        if args.command == "storage":
+        if args.command == "storage" and args.storage_command == "cache-inventory":
+            result = worker_cache_inventory(config, password=password)
+        elif args.command == "storage":
             if not config.get("managed_cache_roots"):
                 raise ValueError("Configure managed_cache_roots before running cleanup")
             cleaner = CleanupManager(

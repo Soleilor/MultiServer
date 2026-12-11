@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -376,9 +377,42 @@ def published(directory, manifest):
     return True
 
 
+def cache_inventory(root, cutoff):
+    root = Path(root).expanduser()
+    if not root.is_absolute() or root.resolve() != root:
+        raise ValueError("Cache root must be an absolute, non-symlink path")
+    summary = {"root": str(root), "status": "scanned", "files": 0,
+               "allocated_bytes": 0, "past_retention_files": 0,
+               "past_retention_allocated_bytes": 0}
+    if not root.exists():
+        return dict(summary, status="missing")
+    for directory in root.iterdir():
+        if directory.is_symlink() or not directory.is_dir():
+            continue
+        if not re.fullmatch(r"[0-9a-f]{64}", directory.name):
+            continue
+        for path in directory.iterdir():
+            if path.name.startswith("."):
+                continue
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                continue
+            summary["files"] += 1
+            summary["allocated_bytes"] += info.st_blocks * 512
+            if info.st_mtime <= cutoff:
+                summary["past_retention_files"] += 1
+                summary["past_retention_allocated_bytes"] += info.st_blocks * 512
+    return summary
+
+
 def dispatch(operation, data):
     if operation == "inventory":
         return inventory(data["roots"], data["usage_paths"])
+    if operation == "cache_inventory":
+        return cache_inventory(data["root"], data["cutoff"])
     if operation == "telemetry":
         return telemetry(data["roots"])
     if operation == "launch_job":

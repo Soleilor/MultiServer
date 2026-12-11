@@ -127,7 +127,7 @@ API 使用 `POST /api/jobs/sweep` 提交相同结构。MCP 提供 `submit_parame
 
 ## Managed cache cleanup
 
-在运行控制端的账户下，可将下面一行加入 crontab。默认每天按服务器本地时间 04:00 生成预览清单，摘要写入用户运行目录下的 `logs/cleanup-preview.log`。具体范围由控制端的 `managed_cache_roots` 决定。执行清理仍需使用已审核的计划 ID。
+在运行控制端的账户下，可将下面一行加入 crontab。默认每天按服务器本地时间 04:00 生成预览清单，摘要写入用户运行目录下的 `logs/cleanup-preview.log`。跨节点缓存用量和超过保留期的文件数保存在 logs/worker-cache-inventory.json，也可用 multiserver storage cache-inventory 立即查询。过期计数仅依据文件时间。清理预览的具体范围由控制端的 `managed_cache_roots` 决定。执行清理仍需使用已审核的计划 ID。
 
 ```cron
 0 4 * * * /usr/bin/flock -n "$HOME/.local/share/multiserver/cleanup-preview.lock" "$HOME/.local/share/multiserver/source/deploy/multiserver-run-cleanup-preview.sh"
