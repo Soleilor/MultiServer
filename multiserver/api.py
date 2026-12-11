@@ -115,9 +115,9 @@ def create_app(config_path=None, queue=None):
             raise HTTPException(status_code=409, detail=str(exc))
 
     @app.get("/api/jobs")
-    def list_jobs(state: Optional[str] = None, limit: int = 100):
+    def list_jobs(state: Optional[str] = None, limit: int = 100, project_id: Optional[str] = None):
         try:
-            jobs = job_queue.list(state=state, limit=limit)
+            jobs = job_queue.list(state=state, limit=limit, project_id=project_id)
             return [refresh_job(config, job_queue, job, password=ssh_password) for job in jobs]
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))

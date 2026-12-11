@@ -99,21 +99,24 @@ class JobQueue:
                 )
         return [self.get(job_id) for job_id in job_ids]
 
-    def list(self, state=None, limit=100):
+    def list(self, state=None, limit=100, project_id=None):
         if state is not None and state not in STATES:
             raise ValueError(f"Unknown job state: {state}")
         if not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
+        conditions, values = [], []
+        if state:
+            conditions.append("state=?")
+            values.append(state)
+        if project_id is not None:
+            conditions.append("json_extract(spec_json, '$.project')=?")
+            values.append(project_id)
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with self._connect() as connection:
-            if state:
-                rows = connection.execute(
-                    "SELECT * FROM jobs WHERE state=? ORDER BY created_at DESC LIMIT ?",
-                    (state, limit),
-                ).fetchall()
-            else:
-                rows = connection.execute(
-                    "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)
-                ).fetchall()
+            rows = connection.execute(
+                "SELECT * FROM jobs" + where + " ORDER BY created_at DESC LIMIT ?",
+                (*values, limit),
+            ).fetchall()
             states = self._dependency_snapshot(connection)
         return [self._with_dependency_status(self._record(row), states) for row in rows]
 

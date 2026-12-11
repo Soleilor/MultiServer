@@ -50,6 +50,12 @@ class ApiTests(unittest.TestCase):
             ["archive-only", "old-project", "shared"],
         )
 
+    def test_jobs_project_filter_is_applied_before_limit(self):
+        old = self.queue.submit({"name": "old", "project": "focused"})
+        self.queue.submit({"name": "new", "project": "other"})
+        response = self.client.get("/api/jobs", params={"project_id": "focused", "limit": 1})
+        self.assertEqual([row["job_id"] for row in response.json()], [old["job_id"]])
+
     def test_cluster_response_includes_reserved_gpu_indices(self):
         self.queue.submit({
             "name": "reserve-one-gpu", "resources": {"gpu_count": 1},

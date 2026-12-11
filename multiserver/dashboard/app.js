@@ -114,7 +114,43 @@
     $('#cleanup-empty').classList.toggle('hidden',Boolean(plan?.candidates?.length));
     $('#cleanup-table').innerHTML=(plan?.candidates||[]).map(item=>`<tr><td class="primary-cell">${esc(item.path)}</td><td>${bytes(item.bytes)}</td><td class="secondary-cell">${esc(item.sha256)}</td><td>${esc(item.canonical_asset_ids.join(', '))}</td></tr>`).join('');
   }
+  let projectRequest = 0;
+  async function loadProject(loadIndex = false) {
+    const request = ++projectRequest;
+    const select = $('#project-select');
+    const status = $('#project-status');
+    status.textContent = '正在加载…';
+    $('#project-jobs').replaceChildren();
+    $('#project-assets').replaceChildren();
+    try {
+      if (loadIndex) {
+        const selected = select.value;
+        const projects = await api('/api/projects');
+        if (request !== projectRequest) return;
+        select.replaceChildren(...projects.map(id => new Option(id, id)));
+        if (projects.includes(selected)) select.value = selected;
+        select.disabled = projects.length === 0;
+      }
+      if (!select.value) {
+        status.textContent = '暂无项目';
+        return;
+      }
+      const params = new URLSearchParams({project_id: select.value, limit: '20'});
+      const [jobs, assets] = await Promise.all([api('/api/jobs?' + params), api('/api/assets?' + params)]);
+      if (request !== projectRequest) return;
+      status.textContent = '各显示最近 20 条记录';
+      $('#project-jobs').innerHTML = jobs.map(job =>
+        `<div class="compact-item"><div><div class="compact-name">${esc(job.name)}</div><div class="compact-meta">${date(job.created_at)} · ${esc(job.spec.git_revision || '版本未登记')}</div></div>${pill(job.state)}</div>`
+      ).join('') || '<div class="empty">暂无任务</div>';
+      $('#project-assets').innerHTML = assets.map(asset =>
+        `<div class="compact-item"><div><div class="compact-name">${esc(asset.canonical_path.split('/').pop())}</div><div class="compact-meta">${esc(asset.asset_type)} · ${bytes(asset.size_bytes)}<br>${esc(asset.asset_id)}</div></div><span class="muted">${esc(asset.verification_status)}</span></div>`
+      ).join('') || '<div class="empty">暂无归档资产</div>';
+    } catch (error) {
+      if (request === projectRequest) status.textContent = '无法加载项目：' + error.message;
+    }
+  }
   async function refreshAll() {
+    if (state.page === 'projects') void loadProject(true);
     if (state.busy) return; state.busy = true;
     try {
       const results=await Promise.allSettled([api('/api/cluster'),api('/api/jobs?limit=100'),api('/api/assets?limit=100')]);
@@ -128,12 +164,13 @@
     } catch (error) { toast(error.message,true); }
     finally { state.busy=false; }
   }
-  function showPage(page) { state.page=page;document.querySelectorAll('.page').forEach(el=>el.classList.toggle('hidden',el.id!==`page-${page}`));document.querySelectorAll('.nav-item').forEach(el=>el.classList.toggle('active',el.dataset.page===page));$('#page-crumb').textContent={overview:'总览',cluster:'计算节点',jobs:'实验任务',assets:'研究资产',storage:'存储与清理'}[page];history.replaceState(null,'','#'+page); }
+  function showPage(page) { state.page=page;document.querySelectorAll('.page').forEach(el=>el.classList.toggle('hidden',el.id!==`page-${page}`));document.querySelectorAll('.nav-item').forEach(el=>el.classList.toggle('active',el.dataset.page===page));$('#page-crumb').textContent={overview:'总览',cluster:'计算节点',projects:'科研项目',jobs:'实验任务',assets:'研究资产',storage:'存储与清理'}[page];history.replaceState(null,'','#'+page);if(page==='projects')void loadProject(true); }
   function openDetails(title,body,eyebrow='DETAILS') { $('#detail-title').textContent=title;$('#detail-eyebrow').textContent=eyebrow;$('#detail-body').textContent=typeof body==='string'?body:JSON.stringify(body,null,2);$('#detail-dialog').showModal(); }
   refreshAll();
   document.querySelectorAll('.nav-item').forEach(button=>button.addEventListener('click',()=>showPage(button.dataset.page)));
   document.querySelectorAll('[data-goto]').forEach(button=>button.addEventListener('click',()=>showPage(button.dataset.goto)));
   document.querySelectorAll('[data-action="new-job"]').forEach(button=>button.addEventListener('click',()=>$('#job-dialog').showModal()));
+  $('#project-select').addEventListener('change', () => loadProject());
   $('#disconnect').addEventListener('click',refreshAll);$('#refresh').addEventListener('click',refreshAll);
   $('#job-filters').addEventListener('click',event=>{const button=event.target.closest('[data-state]');if(!button)return;state.jobState=button.dataset.state;$('#job-filters').querySelectorAll('button').forEach(item=>item.classList.toggle('selected',item===button));renderJobs();});
   $('#jobs-table').addEventListener('click',async event=>{const button=event.target.closest('[data-job-action]');if(!button)return;try{if(button.dataset.jobAction==='logs'){const result=await api(`/api/jobs/${encodeURIComponent(button.dataset.job)}/logs`);openDetails('任务日志',result.content,'JOB LOG');}else{await api(`/api/jobs/${encodeURIComponent(button.dataset.job)}/cancel`,{method:'POST'},true);toast('已发送取消请求');await refreshAll();}}catch(error){toast(error.message,true);}});
@@ -144,7 +181,7 @@
   $('#apply-cleanup').addEventListener('click',async()=>{const plan=state.cleanupPlan;if(!plan)return;const confirmation=prompt(`此操作仅影响当前精确计划。输入 DELETE ${plan.plan_id} 确认`);if(confirmation===null)return;try{state.cleanupPlan=await api('/api/storage/cleanup/apply',{method:'POST',body:JSON.stringify({plan_id:plan.plan_id,confirmation})},true);renderCleanupPlan();toast(`清理状态：${state.cleanupPlan.status}`);await refreshAll();}catch(error){toast(error.message,true);}});
   $('#job-form').addEventListener('submit',async event=>{event.preventDefault();const form=new FormData(event.currentTarget);let command;try{command=JSON.parse(form.get('command'));if(!Array.isArray(command)||!command.every(x=>typeof x==='string'))throw new Error('命令必须是字符串数组');}catch(error){$('#form-error').textContent=error.message;return;}const resources={gpu_count:Number(form.get('gpu_count')),cpu_count:Number(form.get('cpu_count')),ram_mib:Number(form.get('ram_mib'))};if(form.get('gpu_type'))resources.gpu_type=form.get('gpu_type');const dependencies=String(form.get('depends_on')||'').split(',').map(value=>value.trim()).filter(Boolean);const body={name:form.get('name'),working_directory:form.get('working_directory'),command,resources,project:form.get('project')||null,depends_on:dependencies};const rawParameters=String(form.get('parameters')||'').trim();let endpoint='/api/jobs';if(rawParameters){try{body.parameters=JSON.parse(rawParameters);if(!body.parameters||Array.isArray(body.parameters)||typeof body.parameters!=='object')throw new Error('参数扫描必须是 JSON 对象');endpoint='/api/jobs/sweep';}catch(error){$('#form-error').textContent=error.message;return;}}try{const result=await api(endpoint,{method:'POST',body:JSON.stringify(body)},true);$('#job-dialog').close();event.currentTarget.reset();toast(result.job_count?`已提交 ${result.job_count} 组参数任务`:'任务已加入队列');showPage('jobs');await refreshAll();}catch(error){$('#form-error').textContent=error.message;}});
   $('#close-detail').addEventListener('click',()=>$('#detail-dialog').close());
-  window.addEventListener('hashchange',()=>{const page=location.hash.slice(1);if(['overview','cluster','jobs','assets','storage'].includes(page))showPage(page);});
-  if(location.hash) {const page=location.hash.slice(1);if(['overview','cluster','jobs','assets','storage'].includes(page))showPage(page);}
+  window.addEventListener('hashchange',()=>{const page=location.hash.slice(1);if(['overview','cluster','projects','jobs','assets','storage'].includes(page))showPage(page);});
+  if(location.hash) {const page=location.hash.slice(1);if(['overview','cluster','projects','jobs','assets','storage'].includes(page))showPage(page);}
   setInterval(()=>{if(!$('#app').classList.contains('hidden'))refreshAll();},15000);
 })();
