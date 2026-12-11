@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -55,6 +56,9 @@ def run_ssh(host, remote_command, password=None, input_data=None):
             command, check=True, text=True, capture_output=True, input=input_data,
             timeout=25,
         ).stdout
+    sshpass = shutil.which("sshpass") or os.environ.get("MULTISERVER_SSHPASS_BIN")
+    if not sshpass or not Path(sshpass).is_file():
+        raise RuntimeError("Password SSH requires the local sshpass executable")
     command = [
         "ssh", "-o", "ConnectTimeout=8",
         "-o", "PreferredAuthentications=password,keyboard-interactive",
@@ -63,7 +67,7 @@ def run_ssh(host, remote_command, password=None, input_data=None):
     environment = os.environ.copy()
     environment["SSHPASS"] = password
     process = subprocess.run(
-        ["sshpass", "-e", *command],
+        [sshpass, "-e", *command],
         check=False, text=True, capture_output=True, env=environment, input=input_data,
         timeout=25,
     )
@@ -108,7 +112,10 @@ def transfer(source, target, *, host=None, upload=False, resume=False, password=
         # inherited environment rather than putting it in argv or a config file.
         environment = os.environ.copy()
         environment["SSHPASS"] = password
-        environment["RSYNC_RSH"] = "sshpass -e ssh -o ConnectTimeout=8"
+        sshpass = shutil.which("sshpass") or environment.get("MULTISERVER_SSHPASS_BIN")
+        if not sshpass:
+            raise RuntimeError("Password rsync requires the local sshpass executable")
+        environment["RSYNC_RSH"] = shlex.join([sshpass, "-e", "ssh", "-o", "ConnectTimeout=8"])
         subprocess.run(args, check=True, stdout=sys.stderr, env=environment)
 
 
@@ -455,7 +462,9 @@ def main():
     args = parser().parse_args()
     try:
         config = json.loads(args.config.read_text())
-        password = getpass.getpass("SSH password (used in memory only): ") if args.password_auth else None
+        password = os.environ.get("MULTISERVER_SSH_PASSWORD")
+        if args.password_auth:
+            password = getpass.getpass("SSH password (used in memory only): ")
         database = config.get("task_database", str(Path.home() / ".local" / "share" / "multiserver" / "jobs.sqlite3"))
         queue = JobQueue(database)
         registry = AssetRegistry(database)
