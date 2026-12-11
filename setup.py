@@ -13,5 +13,6 @@ setup(
     entry_points={"console_scripts": [
         "multiserver=multiserver.cli:main",
         "multiserver-api=multiserver.api:main",
+        "multiserver-mcp=multiserver.mcp_server:main",
     ]},
 )

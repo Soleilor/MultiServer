@@ -12,6 +12,7 @@ dependencies = ["PyYAML>=6.0", "fastapi>=0.110", "uvicorn>=0.27"]
 [project.scripts]
 multiserver = "multiserver.cli:main"
 multiserver-api = "multiserver.api:main"
+multiserver-mcp = "multiserver.mcp_server:main"
 
 [tool.setuptools]
 packages = ["multiserver", "multiserver.dashboard"]

@@ -1,0 +1,53 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from multiserver.mcp_server import Gateway, TOOLS, dispatch_message
+
+
+class McpTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        root = Path(self.temp.name)
+        self.config = root / "cluster.json"
+        self.config.write_text(json.dumps({"nodes": {}, "assets": {}, "task_database": str(root / "state.sqlite3")}))
+        self.gateway = Gateway(self.config)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_required_tools_are_registered_and_write_tools_marked(self):
+        by_name = {tool["name"]: tool for tool in TOOLS}
+        required = {
+            "get_cluster_status", "search_assets", "list_projects", "search_experiments",
+            "submit_experiment", "get_experiment_status", "get_experiment_logs",
+            "compare_experiments", "archive_experiment", "preview_cleanup",
+        }
+        self.assertTrue(required.issubset(by_name))
+        self.assertTrue(by_name["search_assets"]["annotations"]["readOnlyHint"])
+        self.assertFalse(by_name["submit_experiment"]["annotations"]["readOnlyHint"])
+
+    def test_submit_and_search_tools_use_persistent_queue(self):
+        submitted = self.gateway.call("submit_experiment", {
+            "name": "mcp-pilot", "command": ["python", "run.py"],
+            "working_directory": "/tmp", "resources": {"gpu_count": 1},
+        })
+        found = self.gateway.call("search_experiments", {"query": "pilot"})
+        self.assertEqual(found[0]["job_id"], submitted["job_id"])
+        self.assertEqual(found[0]["state"], "queued")
+
+    def test_cleanup_preview_never_marks_files_deletable_without_policy(self):
+        result = self.gateway.call("preview_cleanup", {})
+        self.assertEqual(result["deletion_candidates"], [])
+        self.assertIn("No files are deleted", result["reason"])
+
+    def test_mcp_initialize_and_tools_list(self):
+        init = dispatch_message({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}, self.gateway, [False])
+        self.assertEqual(init["result"]["serverInfo"]["name"], "multiserver")
+        listing = dispatch_message({"jsonrpc":"2.0","id":2,"method":"tools/list"}, self.gateway, [True])
+        self.assertIn("tools", listing["result"])
+
+
+if __name__ == "__main__":
+    unittest.main()

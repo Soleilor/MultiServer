@@ -124,3 +124,16 @@ multiserver-api
 ```
 
 REST API 的资产登记接受调用者提供的校验值，并将校验状态记为 `unverified`；需在资产实际存储位置完成校验后，才能作为已验证归档对待。公开 API 支持检索、详情和 pin 状态维护。
+
+## MCP Server
+
+`multiserver-mcp` exposes the same cluster, task, experiment, asset and archive operations over MCP stdio. Set `MULTISERVER_CONFIG` in the MCP host environment to the private cluster configuration. Read-only tools are annotated read-only. Task submission, execution, cancellation and archive publishing are separate write tools. Cleanup is preview-only and reports review requirements without deleting files.
+
+Example Codex MCP server entry:
+
+```toml
+[mcp_servers.multiserver]
+command = "multiserver-mcp"
+[mcp_servers.multiserver.env]
+MULTISERVER_CONFIG = "/path/to/private/cluster.json"
+```
