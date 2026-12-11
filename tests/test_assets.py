@@ -65,6 +65,33 @@ class AssetRegistryTests(unittest.TestCase):
         registry = AssetRegistry(config["task_database"])
         self.assertEqual(registry.search(project_id="frb")[0]["asset_type"], "checkpoint")
 
+    def test_republishing_existing_archive_repairs_registry_and_retries_backup(self):
+        root = Path(self.temp.name)
+        source = root / "run"
+        source.mkdir()
+        (source / "best.pt").write_bytes(b"weights")
+        database = root / "registry.sqlite3"
+        config = {
+            "storage": {"root": str(root / "archive")},
+            "backup": {"ssh_host": "backup", "root": "/backup"},
+            "task_database": str(database),
+        }
+        metadata = {"retention_class": "critical"}
+        spec = {"metadata": metadata, "outputs": ["best.pt"]}
+        with patch("multiserver.cli.backup_asset", side_effect=OSError("backup unavailable")):
+            first = publish(config, "retry-run", source, spec, root / "locks")
+        self.assertTrue(first["assets"])
+        self.assertEqual(first["assets"][0]["backup_status"], "failed")
+
+        with patch("multiserver.cli.backup_asset", return_value={
+            "path": "/backup/runs/retry-run/best.pt", "status": "verified",
+        }) as backup:
+            second = publish(config, "retry-run", source, spec, root / "locks")
+        self.assertTrue(second["existing"])
+        self.assertEqual(second["assets"][0]["backup_status"], "verified")
+        backup.assert_called_once()
+        self.assertEqual(len(AssetRegistry(database).search(experiment_id="retry-run")), 1)
+
     def test_publish_marks_independent_checkpoint_backup_only_after_verification(self):
         root = Path(self.temp.name)
         source = root / "run"

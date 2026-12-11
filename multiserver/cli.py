@@ -26,6 +26,7 @@ from .jobs import JobQueue
 from .experiments import compare_experiments
 from .lifecycle import CleanupManager
 from .sweeps import expand_parameter_sweep
+from .weft_backend import WeftBackend
 
 
 ENDPOINT_SOURCE = Path(__file__).with_name("endpoint.py")
@@ -174,6 +175,32 @@ def run_next_job(config, queue, password=None):
         return {"status": "no_feasible_job"}
     spec = job["spec"]
     node = config["nodes"][job["assigned_node"]]
+    if config.get("scheduler", {}).get("backend", "ssh") == "weft":
+        backend = WeftBackend(config, password=password)
+        remote = None
+        try:
+            host = node.get("weft_host") or node.get("ssh_host")
+            if not host:
+                raise ValueError(f"No Weft host configured for node {job['assigned_node']}")
+            remote = backend.submit(
+                spec, host, job["job_id"],
+                gpu_indices=job.get("reserved_gpu_indices", []),
+            )
+            remote_job_id = remote["job_id"]
+            return queue.start(
+                job["job_id"], job["assigned_node"], None,
+                "weft:" + remote_job_id, None,
+                execution_backend="weft", backend_job_id=remote_job_id,
+                backend_source_pin=remote.get("source_pin"),
+            )
+        except Exception as exc:
+            if remote and remote.get("job_id"):
+                try:
+                    backend.cancel(remote["job_id"])
+                except Exception:
+                    pass
+            queue.fail_launch(job["job_id"], str(exc))
+            raise
     state_dir = node.get("worker_state_dir", "~/.local/state/multiserver/jobs")
     remote = None
     try:
@@ -222,21 +249,36 @@ def scheduler_loop(config, database, interval=20, password=None, stop_when_idle=
 
 def refresh_job(config, queue, job, password=None):
     if job["state"] == "running":
-        node = node_for_job(config, job)
-        remote = call_endpoint(
-            node["ssh_host"], "job_status", password=password,
-            state_path=job["remote_state_path"],
-        )
-        if remote.get("status") in ("succeeded", "failed", "cancelled"):
-            job = queue.finish(job["job_id"], remote["status"])
-        elif remote.get("status") == "stale":
-            return queue.finish(
-                job["job_id"], "failed",
-                error="Worker disappeared before recording a terminal state",
-            )
+        if job.get("execution_backend") == "weft":
+            remote = WeftBackend(config, password=password).status(job["backend_job_id"])
+            status = str(remote.get("status", "")).lower()
+            terminal_states = {
+                "completed": "succeeded", "succeeded": "succeeded",
+                "failed": "failed", "dead": "failed", "killed": "failed",
+                "canceled": "cancelled", "cancelled": "cancelled",
+            }
+            terminal_state = terminal_states.get(status)
+            if terminal_state:
+                job = queue.finish(job["job_id"], terminal_state)
+            else:
+                job["remote"] = remote
+                return job
         else:
-            job["remote"] = remote
-            return job
+            node = node_for_job(config, job)
+            remote = call_endpoint(
+                node["ssh_host"], "job_status", password=password,
+                state_path=job["remote_state_path"],
+            )
+            if remote.get("status") in ("succeeded", "failed", "cancelled"):
+                job = queue.finish(job["job_id"], remote["status"])
+            elif remote.get("status") == "stale":
+                return queue.finish(
+                    job["job_id"], "failed",
+                    error="Worker disappeared before recording a terminal state",
+                )
+            else:
+                job["remote"] = remote
+                return job
     if job["state"] == "succeeded" and job["spec"].get("outputs"):
         if job.get("artifact_archive_status") != "uploaded":
             try:
@@ -268,20 +310,27 @@ def archive_job_outputs(config, queue, job, password=None, claimed=False):
     with tempfile.TemporaryDirectory(prefix="multiserver-job-archive-") as directory:
         local_root = Path(directory)
         for relative in outputs:
-            remote_info = call_endpoint(
-                node["ssh_host"], "inspect_job_output", password=password,
-                working_directory=working_directory, relative_path=relative,
-            )
             destination = local_root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            transfer(
-                Path(remote_info["path"]), destination, host=node["ssh_host"],
-                password=password,
-            )
-            if destination.stat().st_size != remote_info["size_bytes"]:
-                raise ValueError("Output size changed during transfer: " + relative)
-            if digest(destination) != remote_info["sha256"]:
-                raise ValueError("Output checksum mismatch after transfer: " + relative)
+            if job.get("execution_backend") == "weft":
+                WeftBackend(config, password=password).fetch_artifact(
+                    job["backend_job_id"], relative, destination,
+                )
+            else:
+                remote_info = call_endpoint(
+                    node["ssh_host"], "inspect_job_output", password=password,
+                    working_directory=working_directory, relative_path=relative,
+                )
+                transfer(
+                    Path(remote_info["path"]), destination, host=node["ssh_host"],
+                    password=password,
+                )
+                if destination.stat().st_size != remote_info["size_bytes"]:
+                    raise ValueError("Output size changed during transfer: " + relative)
+                if digest(destination) != remote_info["sha256"]:
+                    raise ValueError("Output checksum mismatch after transfer: " + relative)
+            if not destination.is_file():
+                raise ValueError("Archived output is missing after transfer: " + relative)
         metadata = {
             "project_id": spec.get("project"),
             "git_revision": spec.get("git_revision"),
@@ -289,6 +338,8 @@ def archive_job_outputs(config, queue, job, password=None, claimed=False):
             "input_assets": spec.get("inputs", []),
             "dataset_version": spec.get("dataset_version"),
             "job_id": job["job_id"],
+            "execution_backend": job.get("execution_backend", "ssh"),
+            "execution_source_pin": job.get("backend_source_pin"),
         }
         lock_dir = Path.home() / ".cache" / "multiserver" / "locks"
         publish(
@@ -367,13 +418,15 @@ def publish(config, run_id, source, spec, lock_dir, password=None):
     stage_key = hashlib.sha256(worker_source.encode()).hexdigest()
     params = {"root": root, "run_id": run_id, "manifest": manifest, "stage_key": stage_key}
     with run_lock(lock_dir, run_id):
-        if call_endpoint(host, "status", password=password, **params):
-            return {"run_id": run_id, "path": str(Path(root) / "runs" / run_id), "existing": True}
-        stage = Path(call_endpoint(host, "prepare", password=password, **params))
-        for entry in manifest["files"]:
-            relative = entry["path"]
-            transfer(source / relative, stage / relative, host=host, upload=True, resume=True, password=password)
-        destination = call_endpoint(host, "commit", password=password, **params)
+        existing = call_endpoint(host, "status", password=password, **params)
+        if existing:
+            destination = str(Path(root) / "runs" / run_id)
+        else:
+            stage = Path(call_endpoint(host, "prepare", password=password, **params))
+            for entry in manifest["files"]:
+                relative = entry["path"]
+                transfer(source / relative, stage / relative, host=host, upload=True, resume=True, password=password)
+            destination = call_endpoint(host, "commit", password=password, **params)
     database = config.get("task_database", str(Path.home() / ".local" / "share" / "multiserver" / "jobs.sqlite3"))
     registry = AssetRegistry(database)
     metadata = spec.get("metadata", {})
@@ -421,7 +474,7 @@ def publish(config, run_id, source, spec, lock_dir, password=None):
             asset = registry.set_backup_status(asset["asset_id"], backup_status)
         registered.append(asset)
     return {
-        "run_id": run_id, "path": destination, "existing": False,
+        "run_id": run_id, "path": destination, "existing": existing,
         "assets": registered, "backups": backup_results,
     }
 
@@ -626,22 +679,28 @@ def main():
             elif args.jobs_command == "cancel":
                 existing = queue.get(args.job_id)
                 if existing["state"] == "running":
-                    node = node_for_job(config, existing)
-                    result = call_endpoint(
-                        node["ssh_host"], "cancel_job", password=password,
-                        state_path=existing["remote_state_path"],
-                    )
+                    if existing.get("execution_backend") == "weft":
+                        result = WeftBackend(config, password=password).cancel(existing["backend_job_id"])
+                    else:
+                        node = node_for_job(config, existing)
+                        result = call_endpoint(
+                            node["ssh_host"], "cancel_job", password=password,
+                            state_path=existing["remote_state_path"],
+                        )
                 else:
                     result = queue.cancel(args.job_id)
             elif args.jobs_command == "retry":
                 result = queue.retry(args.job_id)
             elif args.jobs_command == "logs":
                 existing = queue.get(args.job_id)
-                node = node_for_job(config, existing)
-                result = call_endpoint(
-                    node["ssh_host"], "job_logs", password=password,
-                    log_path=existing["log_path"],
-                )
+                if existing.get("execution_backend") == "weft":
+                    result = WeftBackend(config, password=password).logs(existing["backend_job_id"])
+                else:
+                    node = node_for_job(config, existing)
+                    result = call_endpoint(
+                        node["ssh_host"], "job_logs", password=password,
+                        log_path=existing["log_path"],
+                    )
             elif args.jobs_command == "run-next":
                 result = run_next_job(config, queue, password=password)
             else:

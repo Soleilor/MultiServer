@@ -201,6 +201,9 @@ def create_app(config_path=None, queue=None):
         try:
             job = job_queue.get(job_id)
             if job["state"] == "running":
+                if job.get("execution_backend") == "weft":
+                    from .weft_backend import WeftBackend
+                    return WeftBackend(config, password=ssh_password).cancel(job["backend_job_id"])
                 node = config["nodes"].get(job["assigned_node"])
                 if not node or not node.get("ssh_host"):
                     raise HTTPException(status_code=409, detail="Assigned node is not configured")
@@ -225,6 +228,10 @@ def create_app(config_path=None, queue=None):
     def get_logs(job_id):
         try:
             job = job_queue.get(job_id)
+            if job.get("execution_backend") == "weft":
+                from .weft_backend import WeftBackend
+                logs = WeftBackend(config, password=ssh_password).logs(job["backend_job_id"])
+                return {"job_id": job["job_id"], "content": logs}
             node = config["nodes"].get(job["assigned_node"])
             if not node or not job.get("log_path"):
                 raise HTTPException(status_code=409, detail="Job has no remote log")

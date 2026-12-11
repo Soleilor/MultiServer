@@ -34,6 +34,8 @@ class JobQueue:
                 ("remote_state_path", "TEXT"), ("log_path", "TEXT"),
                 ("artifact_archive_status", "TEXT NOT NULL DEFAULT 'not_requested'"),
                 ("artifact_run_id", "TEXT"), ("artifact_error", "TEXT"),
+                ("execution_backend", "TEXT NOT NULL DEFAULT 'ssh'"),
+                ("backend_job_id", "TEXT"), ("backend_source_pin", "TEXT"),
             ):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
@@ -203,13 +205,14 @@ class JobQueue:
             raise ValueError(f"Only failed or cancelled jobs can be retried, current state is {original['state']}")
         return self.submit(original["spec"], parent_job_id=job_id)
 
-    def start(self, job_id, node_id, worker_pid, state_path, log_path):
+    def start(self, job_id, node_id, worker_pid, state_path, log_path,
+              execution_backend="ssh", backend_job_id=None, backend_source_pin=None):
         now = time.time()
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
-                "UPDATE jobs SET state='running',assigned_node=?,worker_pid=?,remote_state_path=?,log_path=?,updated_at=? WHERE job_id=? AND state='queued' AND assigned_node=?",
-                (node_id, worker_pid, state_path, log_path, now, job_id, node_id),
+                "UPDATE jobs SET state='running',assigned_node=?,worker_pid=?,remote_state_path=?,log_path=?,execution_backend=?,backend_job_id=?,backend_source_pin=?,updated_at=? WHERE job_id=? AND state='queued' AND assigned_node=?",
+                (node_id, worker_pid, state_path, log_path, execution_backend, backend_job_id, backend_source_pin, now, job_id, node_id),
             )
             row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if cursor.rowcount == 1:
