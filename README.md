@@ -125,18 +125,16 @@ resources:
 
 ## REST API
 
-API 使用单独的只读和写入 Bearer Token。令牌从环境变量读取，不放在配置文件或仓库。默认只监听本机回环地址：
+API 与 Dashboard 不要求账户、密码或 Token。服务器部署默认绑定本机回环地址：
 
 ```bash
 export MULTISERVER_CONFIG="$HOME/.config/multiserver/cluster.json"
-export MULTISERVER_READ_TOKEN="<read-token>"
-export MULTISERVER_WRITE_TOKEN="<write-token>"
 multiserver-api
 ```
 
-提供 `/api/cluster`、`/api/jobs`、任务状态、提交、取消、重试、日志、资源预留和执行接口，以及 `/api/experiments/compare` 和 `/api/assets` 检索、登记、详情和 pin 接口。公开的 `/api/health` 只报告服务可用性。写入操作需要写令牌，查询操作需要读令牌。绑定外部接口前应由部署环境提供 TLS 和令牌保管。
+提供 `/api/cluster`、`/api/jobs`、任务状态、提交、取消、重试、日志、资源预留和执行接口，以及 `/api/experiments/compare` 和 `/api/assets` 检索、登记、详情和 pin 接口。绑定集群网卡时，能访问该网卡的客户端可直接调用 API。
 
-在浏览器打开 `http://10.10.0.45:8766/` 使用 Dashboard。总览、节点、任务和资产页面读取这些 API。写入令牌可留空以进行只读浏览。令牌只存于 `sessionStorage`，关闭当前浏览器会话后清除。API 绑定集群网卡地址，不经过 TLS 时只应在可信研究网络内访问。
+在浏览器打开 `http://10.10.0.45:8766/` 使用 Dashboard。页面直接读取节点、任务和资产数据，不需要先登录。
 
 ## 资产注册
 

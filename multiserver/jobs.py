@@ -198,6 +198,32 @@ class JobQueue:
                 raise ValueError(f"Unknown job ID: {job_id}")
         return self.get(job_id)
 
+    def claim_artifact_archive(self, job_id, stale_after_seconds=900):
+        now = time.time()
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT state,artifact_archive_status,updated_at FROM jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                connection.rollback()
+                raise ValueError(f"Unknown job ID: {job_id}")
+            claimable = row["state"] == "succeeded" and row["artifact_archive_status"] != "uploaded"
+            lease_active = (
+                row["artifact_archive_status"] == "uploading"
+                and now - row["updated_at"] < stale_after_seconds
+            )
+            if not claimable or lease_active:
+                connection.commit()
+                return False
+            connection.execute(
+                "UPDATE jobs SET artifact_archive_status='uploading',artifact_error=NULL,updated_at=? WHERE job_id=?",
+                (now, job_id),
+            )
+            connection.commit()
+            return True
+
     def fail_launch(self, job_id, error):
         now = time.time()
         with self._connect() as connection:

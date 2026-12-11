@@ -279,6 +279,63 @@ def inspect_job_output(data):
     return {"path": str(path), "size_bytes": stat.st_size, "sha256": digest(path)}
 
 
+def prepare_backup_path(data):
+    root = Path(data["root"]).expanduser().resolve(strict=True)
+    relative = Path(data["relative_path"])
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        raise ValueError("Backup path must stay inside configured backup root")
+    current = root
+    for part in relative.parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("Symlinks are not allowed in backup path")
+        current.mkdir(exist_ok=True)
+    target = current / relative.parts[-1]
+    partial = current / (relative.parts[-1] + ".multiserver-partial")
+    if target.is_symlink() or partial.is_symlink():
+        raise ValueError("Backup target or partial is a symlink")
+    return {"path": str(target), "partial_path": str(partial)}
+
+
+def inspect_backup_file(data):
+    root = Path(data["root"]).expanduser().resolve(strict=True)
+    relative = Path(data["relative_path"])
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        raise ValueError("Backup path must stay inside configured backup root")
+    path = root / relative
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("Symlinks are not allowed in backup path")
+    if not path.is_file():
+        raise ValueError("Backup file is missing")
+    resolved = path.resolve(strict=True)
+    if root not in resolved.parents:
+        raise ValueError("Backup path leaves the configured root")
+    return {"size_bytes": path.stat().st_size, "sha256": digest(path)}
+
+
+def commit_backup_file(data):
+    paths = prepare_backup_path(data)
+    partial = Path(paths["partial_path"])
+    target = Path(paths["path"])
+    if not partial.is_file() or partial.stat().st_size != data["size_bytes"] or digest(partial) != data["sha256"]:
+        raise ValueError("Backup partial failed size or SHA-256 verification")
+    if target.exists():
+        if target.is_file() and not target.is_symlink() and target.stat().st_size == data["size_bytes"] and digest(target) == data["sha256"]:
+            partial.unlink()
+            return {"path": str(target), "already_present": True}
+        raise ValueError("Backup destination already exists with different content")
+    try:
+        os.link(partial, target)
+    except FileExistsError:
+        if not target.is_file() or target.is_symlink() or target.stat().st_size != data["size_bytes"] or digest(target) != data["sha256"]:
+            raise ValueError("Concurrent backup destination conflicts")
+    partial.unlink()
+    return {"path": str(target), "already_present": False}
+
+
 def resolve_file(root, relative):
     if Path(relative).is_absolute():
         raise ValueError(f"Expected a relative path: {relative}")
@@ -330,6 +387,12 @@ def dispatch(operation, data):
         return read_json_asset(data)
     if operation == "inspect_job_output":
         return inspect_job_output(data)
+    if operation == "prepare_backup_path":
+        return prepare_backup_path(data)
+    if operation == "inspect_backup_file":
+        return inspect_backup_file(data)
+    if operation == "commit_backup_file":
+        return commit_backup_file(data)
     root = Path(data["root"])
     final = root / "runs" / data["run_id"]
     if operation == "verify":

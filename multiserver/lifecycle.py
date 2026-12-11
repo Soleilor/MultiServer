@@ -94,6 +94,8 @@ class CleanupManager:
         for asset in assets:
             if asset["verification_status"] != "verified" or asset["pinned"]:
                 continue
+            if asset["retention_class"] in ("critical", "publication") and asset["backup_status"] != "verified":
+                continue
             path = Path(asset["canonical_path"])
             if not path.is_file() or path.is_symlink():
                 continue
@@ -188,6 +190,8 @@ class CleanupManager:
             verified_hashes = set()
             for asset in assets:
                 if asset["verification_status"] != "verified" or asset["pinned"]:
+                    continue
+                if asset["retention_class"] in ("critical", "publication") and asset["backup_status"] != "verified":
                     continue
                 canonical = Path(asset["canonical_path"])
                 if canonical.is_file() and not canonical.is_symlink():

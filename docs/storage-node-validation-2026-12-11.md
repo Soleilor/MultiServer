@@ -20,3 +20,9 @@ The canonical root is `/home/Liq/MultiServer-archive`, owned by `liq:cvlab`, mod
 - The store is appropriate for selected artifacts only. The full 2.1 TB node 37 project tree cannot fit in the observed 1.79 TB free space.
 
 Until an independent backup is validated, irreplaceable raw data, unique checkpoints and publication results must retain their source copies.
+
+## Independent backup node
+
+Node 36 `/home` has about 529 GB available and accepts writes as `liq`. An 8 MiB payload was sent from node 45 to `/home/Liq/MultiServer-backup` and its SHA-256 was verified. The test file was removed. MultiServer is configured to back up checkpoint assets and assets marked `critical` or `publication` to this node. It enforces a 100 GiB minimum free-space reserve and marks backup status verified only after the destination checksum matches. Ordinary artifacts are not copied by default.
+
+The full 620 GB historical archive cannot fit on node 36's current free space while respecting that reserve. The backup root is a selected-artifact target, not a full mirror.

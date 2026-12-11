@@ -1,12 +1,11 @@
-"""Authenticated REST API for cluster telemetry and experiment jobs."""
+"""REST API for cluster telemetry and experiment jobs."""
 
-import hmac
 import json
 import os
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -82,34 +81,21 @@ def create_app(config_path=None, queue=None):
     def dashboard_home():
         return FileResponse(dashboard / "index.html")
 
-    def authorize(required_scope):
-        def dependency(authorization=Header(default=None)):
-            expected = os.environ.get("MULTISERVER_{}_TOKEN".format(required_scope.upper()))
-            if not expected:
-                raise HTTPException(status_code=503, detail="API token is not configured")
-            scheme, _, token = (authorization or "").partition(" ")
-            if scheme.lower() != "bearer" or not hmac.compare_digest(token, expected):
-                raise HTTPException(status_code=401, detail="Invalid bearer token")
-        return dependency
-
-    read_access = authorize("read")
-    write_access = authorize("write")
-
     @app.get("/api/health")
     def health():
         return {"status": "ok"}
 
-    @app.get("/api/cluster", dependencies=[Depends(read_access)])
+    @app.get("/api/cluster")
     def get_cluster():
         return cluster_status(config, password=ssh_password)
 
-    @app.post("/api/storage/cleanup/preview", dependencies=[Depends(write_access)])
+    @app.post("/api/storage/cleanup/preview")
     def preview_storage_cleanup():
         if cleanup is None:
             raise HTTPException(status_code=409, detail="managed_cache_roots are not configured")
         return cleanup.preview()
 
-    @app.post("/api/storage/cleanup/apply", dependencies=[Depends(write_access)])
+    @app.post("/api/storage/cleanup/apply")
     def apply_storage_cleanup(approval: CleanupApproval):
         if cleanup is None:
             raise HTTPException(status_code=409, detail="managed_cache_roots are not configured")
@@ -118,36 +104,46 @@ def create_app(config_path=None, queue=None):
         except (ValueError, OSError) as exc:
             raise HTTPException(status_code=409, detail=str(exc))
 
-    @app.get("/api/jobs", dependencies=[Depends(read_access)])
-    def list_jobs(state=None, limit=100):
+    @app.get("/api/jobs")
+    def list_jobs(state: Optional[str] = None, limit: int = 100):
         try:
             jobs = job_queue.list(state=state, limit=limit)
             return [refresh_job(config, job_queue, job, password=ssh_password) for job in jobs]
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
-    @app.get("/api/experiments/compare", dependencies=[Depends(read_access)])
-    def compare_recorded_experiments(experiment_ids: list[str]):
+    @app.get("/api/experiments/compare")
+    def compare_recorded_experiments(experiment_ids: List[str]):
         try:
             return compare_experiments(experiment_ids, config, job_queue, registry, password=ssh_password)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
-    @app.get("/api/assets", dependencies=[Depends(read_access)])
-    def search_assets(query=None, asset_type=None, project_id=None, pinned=None, limit=100):
+    @app.get("/api/assets")
+    def search_assets(
+        query: Optional[str] = None,
+        asset_type: Optional[str] = None,
+        project_id: Optional[str] = None,
+        pinned: Optional[bool] = None,
+        limit: int = 100,
+        experiment_id: Optional[str] = None,
+    ):
         try:
-            return registry.search(query, asset_type, project_id, pinned, limit)
+            return registry.search(
+                query=query, asset_type=asset_type, project_id=project_id,
+                pinned=pinned, limit=limit, experiment_id=experiment_id,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
-    @app.get("/api/assets/{asset_id}", dependencies=[Depends(read_access)])
+    @app.get("/api/assets/{asset_id}")
     def get_asset(asset_id):
         try:
             return registry.get(asset_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
-    @app.post("/api/assets", status_code=201, dependencies=[Depends(write_access)])
+    @app.post("/api/assets", status_code=201)
     def register_asset(asset: AssetRegistration):
         values = asset.model_dump() if hasattr(asset, "model_dump") else asset.dict()
         try:
@@ -155,34 +151,34 @@ def create_app(config_path=None, queue=None):
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
-    @app.post("/api/assets/{asset_id}/pin", dependencies=[Depends(write_access)])
+    @app.post("/api/assets/{asset_id}/pin")
     def pin_asset(asset_id, pinned=True):
         try:
             return registry.pin(asset_id, pinned=pinned)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
-    @app.get("/api/jobs/{job_id}", dependencies=[Depends(read_access)])
+    @app.get("/api/jobs/{job_id}")
     def get_job(job_id):
         try:
             return refresh_job(config, job_queue, job_queue.get(job_id), password=ssh_password)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
-    @app.post("/api/jobs", status_code=201, dependencies=[Depends(write_access)])
+    @app.post("/api/jobs", status_code=201)
     def submit_job(submission: JobSubmission):
         values = submission.model_dump() if hasattr(submission, "model_dump") else submission.dict()
         return job_queue.submit(values)
 
-    @app.post("/api/jobs/schedule", dependencies=[Depends(write_access)])
+    @app.post("/api/jobs/schedule")
     def schedule_job():
         return job_queue.reserve_next(cluster_status(config))
 
-    @app.post("/api/jobs/run-next", dependencies=[Depends(write_access)])
+    @app.post("/api/jobs/run-next")
     def execute_next_job():
         return run_next_job(config, job_queue, password=ssh_password)
 
-    @app.post("/api/jobs/{job_id}/cancel", dependencies=[Depends(write_access)])
+    @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id):
         try:
             job = job_queue.get(job_id)
@@ -200,14 +196,14 @@ def create_app(config_path=None, queue=None):
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
 
-    @app.post("/api/jobs/{job_id}/retry", status_code=201, dependencies=[Depends(write_access)])
+    @app.post("/api/jobs/{job_id}/retry", status_code=201)
     def retry_job(job_id):
         try:
             return job_queue.retry(job_id)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
 
-    @app.get("/api/jobs/{job_id}/logs", dependencies=[Depends(read_access)])
+    @app.get("/api/jobs/{job_id}/logs")
     def get_logs(job_id):
         try:
             job = job_queue.get(job_id)
