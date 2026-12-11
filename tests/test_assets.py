@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from multiserver.assets import AssetRegistry
-from multiserver.cli import publish
+from multiserver.cli import fetch, publish
 
 
 class AssetRegistryTests(unittest.TestCase):
@@ -35,6 +35,21 @@ class AssetRegistryTests(unittest.TestCase):
         pinned = self.registry.pin(asset["asset_id"])
         self.assertTrue(pinned["pinned"])
         self.assertEqual(self.registry.search(project_id="frb", pinned=True)[0]["git_revision"], "abc123")
+
+    def test_fetch_registered_asset_and_reuse_verified_cache(self):
+        storage = Path(self.temp.name) / "storage"
+        storage.mkdir()
+        weights = storage / "model.pt"
+        weights.write_bytes(b"weights")
+        asset = self.registry.register({
+            **self.record(str(weights)), "verification_status": "verified",
+        })
+        config = {"storage": {"root": str(storage)}}
+        cache = Path(self.temp.name) / "cache"
+        result = fetch(config, asset["asset_id"], cache, registry=self.registry)
+        self.assertEqual(Path(result["path"]).read_bytes(), b"weights")
+        self.assertFalse(result["cached"])
+        self.assertTrue(fetch(config, asset["asset_id"], cache, registry=self.registry)["cached"])
 
     def test_same_path_and_checksum_is_idempotent(self):
         first = self.registry.register(self.record())

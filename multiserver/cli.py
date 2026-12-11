@@ -350,8 +350,21 @@ def archive_job_outputs(config, queue, job, password=None, claimed=False):
     return queue.set_artifact_archive(job["job_id"], "uploaded", run_id=run_id)
 
 
-def fetch(config, asset_id, cache, password=None):
-    asset = config["assets"][identifier(asset_id)]
+def fetch(config, asset_id, cache, password=None, registry=None):
+    asset_id = identifier(asset_id)
+    asset = config.get("assets", {}).get(asset_id)
+    registered = asset is None
+    if registered:
+        if registry is None:
+            raise ValueError(f"Unknown asset ID: {asset_id}")
+        record = registry.get(asset_id)
+        if record["verification_status"] != "verified":
+            raise ValueError(f"Asset has not been verified: {asset_id}")
+        canonical = absolute_path(record["canonical_path"])
+        root = absolute_path(config["storage"]["root"])
+        if canonical == root or root not in canonical.parents:
+            raise ValueError(f"Registered asset is outside the storage root: {asset_id}")
+        asset = {"path": str(canonical), "sha256": record["sha256"]}
     checksum = asset["sha256"]
     if not SHA256.fullmatch(checksum):
         raise ValueError(f"Invalid SHA-256 for {asset_id}")
@@ -360,6 +373,15 @@ def fetch(config, asset_id, cache, password=None):
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists() and digest(target) == checksum:
         return {"asset_id": asset_id, "path": str(target), "cached": True}
+
+    if registered:
+        info = call_endpoint(
+            config["storage"].get("ssh_host"), "inspect_job_output", password=password,
+            working_directory=str(root), relative_path=remote_path.relative_to(root).as_posix(),
+        )
+        if info["sha256"] != checksum:
+            raise ValueError(f"Stored asset checksum does not match: {asset_id}")
+        remote_path = Path(info["path"])
 
     fd, filename = tempfile.mkstemp(dir=target.parent, prefix=".download-")
     os.close(fd)
@@ -711,7 +733,7 @@ def main():
         elif args.command == "audit":
             result = audit(config, password=password)
         elif args.command == "fetch":
-            result = fetch(config, args.asset_id, args.cache, password=password)
+            result = fetch(config, args.asset_id, args.cache, password=password, registry=registry)
         elif args.command == "publish":
             lock_dir = Path.home() / ".cache" / "multiserver" / "locks"
             result = publish(config, args.run_id, args.source, json.loads(args.spec.read_text()), lock_dir, password=password)
