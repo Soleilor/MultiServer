@@ -1,0 +1,8 @@
+{
+  "metadata": {
+    "git_revision": "replace-with-full-commit",
+    "seed": 42,
+    "input_assets": ["dataset-v1"]
+  },
+  "outputs": ["config.json", "metrics.json", "weights/best.pt"]
+}

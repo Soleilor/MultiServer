@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "multiserver"
+version = "0.1.0"
+description = "SSH-based inventory and artifact transfer for research servers"
+requires-python = ">=3.9"
+
+[project.scripts]
+multiserver = "multiserver.cli:main"
+
+[tool.setuptools]
+packages = ["multiserver"]

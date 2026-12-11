@@ -1,2 +1,49 @@
 # MultiServer
-多服务器集群调度
+
+通过 SSH 盘点科研服务器，用 rsync 和 SHA-256 管理数据、权重与实验产物。计算节点使用自己的运行目录，按版本取输入，完成后按清单回传。
+
+## 部署
+
+控制端和参与传输的计算节点需要 Python 3.9+、OpenSSH 客户端和 rsync 3.x。存储端需要 Python 3.9+、SSH 服务和 rsync 3.x。SSH 别名配置在执行命令的机器上，需预先使用已有账号验证主机指纹和非交互登录。仅做远程盘点时，远端需要 Python 和系统的 `df`、`du`。
+
+```bash
+git clone https://github.com/Soleilor/MultiServer.git
+cd MultiServer
+python3 -m venv .venv
+.venv/bin/python -m pip install .
+mkdir -p "$HOME/.config/multiserver"
+cp examples/cluster.example.json "$HOME/.config/multiserver/cluster.json"
+```
+
+修改私有配置中的 SSH 别名、存储目录和资产清单。将资产登记为稳定路径和实际 SHA-256，同一资产内容变更时使用新的版本 ID。省略某个节点或存储项的 `ssh_host` 表示该项在命令执行的本机。控制机的 `nodes` 可以列出整个集群。计算节点只需存储配置及本次所需资产。
+
+存储根目录应当由实验账号管理，暂存目录与正式归档目录须在同一文件系统，且两者都应能由该账号写入。通过 Git 管理通用工具与研究代码，通过存储端归档数据和权重。
+
+## 盘点
+
+```bash
+MS="$PWD/.venv/bin/multiserver"
+CFG="$HOME/.config/multiserver/cluster.json"
+"$MS" --config "$CFG" audit > inventory.json
+```
+
+`audit_paths` 返回容量、可用空间、可用 inode 和挂载信息。`usage_paths` 可选，逐个运行限定在同一文件系统内的 `du`，用于盘点归档、项目副本和缓存等已知目录。大目录扫描有额外 I/O 开销，建议按需配置。部分路径或节点失败时仍输出可读取结果，退出码为 1。
+
+## 实验工作流
+
+在选定计算节点上安装本工具并使用同样的命令变量。按资源和任务状态选择节点，并在该节点用现有的方式启动实验。
+
+```bash
+"$MS" --config "$CFG" fetch dataset-v1 --cache "$HOME/.cache/multiserver/assets"
+```
+
+`fetch` 返回经过校验的本地文件路径。运行实验时固定 Git 提交，将配置、日志、指标和权重写入该次实验独立目录。任务结束、文件写入停止后，准备私有的发布清单。清单以 `examples/run.example.json` 为例，逐项指定要回传的相对文件路径，在 `metadata` 中填写代码提交、种子与输入资产版本。
+
+```bash
+"$MS" --config "$CFG" publish project-run-001 /absolute/path/to/run /absolute/path/to/run.json
+"$MS" --config "$CFG" verify project-run-001
+```
+
+为每次实验使用全局唯一的 run ID。发布端按清单把文件写入存储端暂存目录，逐个核对 SHA-256 后原子发布到 `runs/<run-id>/`。同一计算节点上重新执行相同的发布命令即可复用暂存文件。已发布的相同清单可以重复验证，冲突清单会报错。如果进程被强制终止并留下本机锁目录，确认该 run 已无发布进程后可用 `rmdir` 移除空锁目录，再重试。归档成功后，可将权重路径及 `verify` 返回的校验值登记为资产，供以后按版本拉取。
+
+v0.1 由使用者手动选择节点并启动实验，清理与独立备份由使用者管理。首次迁移历史文件前，应盘点活跃任务依赖和唯一副本。
