@@ -20,10 +20,10 @@ This document tracks the full ResearchHub objective. The current platform is a u
 | MCP and CLI | Working, partial | CLI emits JSON results and supports cluster, jobs, sweeps, assets, experiments, storage cleanup, fetch, publish and verify. MCP exposes cluster, jobs, sweeps, assets, experiment comparison, archive and cleanup tools. A CLI project registry/list command and project-level registry are absent. |
 | Codex integration | Partial | `skills/researchhub-operations/SKILL.md` and repository `AGENTS.md` guide use of the platform. A maintained MCP setup example exists in README. A separately installable Codex package and task-submission history page remain absent. |
 | Open-source evaluation | Complete as a fit review | [`OPEN_SOURCE_EVALUATION_2026-12-11.md`](OPEN_SOURCE_EVALUATION_2026-12-11.md) compares all eight requested projects from official repositories and documents a Weft pilot gate. Weft is now integrated as an opt-in execution backend in the codebase. |
-| Weft execution backend | Implemented locally, not enabled in production | [`weft-integration.md`](weft-integration.md). The ResearchHub queue stores Weft job IDs and source pins, routes status, cancellation and logs, and retrieves declared outputs. The pinned binary and password SSH wrapper are installed on node 45. No agent or runner was started, no Weft backend config was enabled, and no live Weft workload has been submitted. Weft object storage and host registration remain required for worker inputs and pilot execution. |
+| Weft execution backend | Adapter implemented, execution blocked by source storage | [`weft-integration.md`](weft-integration.md). The ResearchHub queue stores Weft job IDs and source pins, routes status, cancellation and logs, and retrieves declared outputs. The pinned binary, password SSH wrapper, isolated host inventory and matching agent are installed on node 45. The Weft runner was started with an empty queue, then stopped. A temporary CPU-only submission failed before queue acceptance because Weft requires Cloudflare R2 to pin source snapshots, and no R2 credentials are configured. No production job was submitted and the ResearchHub backend remains SSH. |
 | MLflow integration | Not implemented | No MLflow tracking client or import/export path exists. |
 | Immutable code revisions and shared projects | Not implemented | Jobs record `git_revision` but workers do not enforce a clean checkout at that revision. Shared code and document synchronization are not provided. |
-| Integration and deployment validation | Partial | The current local suite has 50 tests. Live checks have verified all six nodes, a node 37 smoke job, archive round trips, a node 36 backup checksum, and password SSH through the Weft wrapper from node 45 to node 37. Weft agent/runner and failure-injection integration tests remain. |
+| Integration and deployment validation | Partial | The current local suite has 51 tests. Live checks have verified all six nodes, a node 37 smoke job, archive round trips, a node 36 backup checksum, password SSH through the Weft wrapper, and Weft agent installation with a stopped empty runner. Weft task execution and failure-injection integration tests remain. |
 
 ## Current operating constraints
 
@@ -35,8 +35,8 @@ This document tracks the full ResearchHub objective. The current platform is a u
 
 ## Next implementation steps
 
-1. Configure and register Weft's user-space worker agent on a temporary test host, then validate Weft state recovery and cancellation without changing the production backend.
-2. Configure a Weft object store or replace the named-asset bridge with checksum-verified ResearchHub asset staging and worker-local cache reuse.
-3. Make each job use a verified Git revision or immutable source snapshot, and report dirty or unavailable revisions before launch.
+1. Extend Weft source pinning to use a configurable on-prem S3-compatible endpoint, or implement an equivalent immutable source archive path that does not require Cloudflare R2.
+2. Stage ResearchHub input assets by immutable asset ID and checksum, reuse a node-local cache, and provide lease/reference-safe cleanup.
+3. Make every job use a verified Git revision or immutable source snapshot, and report dirty or unavailable revisions before launch.
 4. Add project and experiment views, historical telemetry and the remaining dashboard pages on top of real API data.
 5. Add scheduled cleanup only for configured managed caches, then verify restart, upload failure, backup failure and stale-worker recovery end to end.

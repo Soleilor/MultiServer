@@ -4,6 +4,8 @@ MultiServer can delegate execution to a pinned Weft CLI while keeping the Resear
 
 The adapter sends the selected ResearchHub node, resource request, exact GPU indices, mapped named asset inputs, output allowlist, and an idempotency key. The Weft source snapshot and returned source pin are associated with the ResearchHub job. ResearchHub polls status, routes cancellation and log requests, retrieves declared outputs with `weft artifact get`, verifies the files during archive publication, and records the archive result in its own registry.
 
+The pinned Weft revision currently requires Cloudflare R2 when any `weft run` pins a source snapshot. `--no-sync` skips the immediate on-prem sync but does not bypass source snapshot upload. Its R2 client constructs a Cloudflare endpoint from an account ID, so an on-prem S3-compatible endpoint is not configurable in this revision. The active MultiServer deployment has no Cloudflare R2 credentials. Weft can discover hosts and run its user-space agent locally, but the execution adapter cannot submit jobs until source pinning gains an on-prem content store or compatible R2 endpoint support is implemented.
+
 The adapter targets Weft commit `9e574b66fccd4d7bb9d6b2d80ec390386725d11a`, which has no published release tag. Build it with `deploy/build-weft.sh`. The script verifies the fetched commit before compiling and places the binary at `~/.local/bin/weft` by default.
 
 ## Control-node setup

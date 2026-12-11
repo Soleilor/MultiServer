@@ -13,7 +13,7 @@ if name not in {"ssh", "scp"}:
 wrapper_directory = str(Path(sys.argv[0]).resolve().parent)
 search_path = os.pathsep.join(
     entry for entry in os.environ.get("PATH", "").split(os.pathsep)
-    if entry and os.path.abspath(entry) != wrapper_directory
+    if entry and str(Path(entry).resolve()) != wrapper_directory
 )
 real_command = shutil.which(name, path=search_path)
 if not real_command:
@@ -46,11 +46,11 @@ while index < len(arguments):
     rewritten.append(argument)
     index += 1
 
-rewritten.extend((
+authentication_options = [
     "-o", "BatchMode=no",
     "-o", "PreferredAuthentications=password,keyboard-interactive",
     "-o", "PubkeyAuthentication=no",
     "-o", "StrictHostKeyChecking=yes",
-))
+]
 os.environ["SSHPASS"] = password
-os.execv(sshpass, [sshpass, "-e", real_command, *rewritten])
+os.execv(sshpass, [sshpass, "-e", real_command, *authentication_options, *rewritten])
