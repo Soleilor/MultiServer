@@ -1,4 +1,4 @@
-"""Authenticated REST API for cluster telemetry and experiment jobs."""
+"""REST API for cluster telemetry and experiment jobs."""
 
 import json
 import os
