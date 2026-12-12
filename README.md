@@ -78,7 +78,7 @@ CPU、内存和 scratch 需求也会在同一 SQLite 原子事务中累计预留
 
 ```yaml
 name: frb-evaluation
-working_directory: /home/liq/Code/FRB信号检测
+working_directory: /home/research/Code/FRB信号检测
 command: [python, evaluate.py, --config, config.yaml]
 env:
   OMP_NUM_THREADS: "4"
@@ -158,7 +158,7 @@ multiserver-api
 
 提供 `/api/cluster`、`/api/jobs`、任务状态、提交、取消、重试、日志、资源预留和执行接口，以及 `/api/experiments/compare` 和 `/api/assets` 检索、登记、详情和 pin 接口。绑定集群网卡时，能访问该网卡的客户端可直接调用 API。
 
-在浏览器打开 `http://10.10.0.45:8766/` 使用 Dashboard。页面直接读取节点、任务和资产数据，不需要先登录。
+在浏览器打开 `http://192.0.2.45:8766/` 使用 Dashboard。页面直接读取节点、任务和资产数据，不需要先登录。
 
 ## 资产注册
 
@@ -184,3 +184,33 @@ command = "multiserver-mcp"
 [mcp_servers.multiserver.env]
 MULTISERVER_CONFIG = "/path/to/private/cluster.json"
 ```
+
+## Direct migration of historical files
+
+Run the migration on the destination server. It opens direct SSH connections to the sources and writes files locally on the destination. A private specification selects which source directories and file patterns to include. Keep the specification and generated plan outside Git.
+
+~~~json
+{
+  "destination": "/absolute/path/to/destination",
+  "sources": [
+    {
+      "id": "worker-a",
+      "host": "worker-a-ssh-alias",
+      "root": "/absolute/path/to/project",
+      "include": ["*.md", "*best.pt", "*final.pt"],
+      "exclude": [".git", ".cache", "nas", "*fast-frex*"]
+    }
+  ]
+}
+~~~
+
+The destination directory must exist. Pattern matching accepts both project-relative paths and basenames. The plan groups files by exact basename, size and modification timestamp at nanosecond precision. Each group keeps every source path and transfers one copy. No content hash is required. Use the configured SSH identity or supply the password through the existing runtime environment variable.
+
+~~~sh
+multiserver-migrate plan private-spec.json private-plan.json
+multiserver-migrate --workers 4 run private-plan.json --min-free-bytes 300000000000
+multiserver-migrate status private-plan.json
+multiserver-migrate verified private-plan.json private-verified.json
+~~~
+
+Keep the plan and rerun the same command after interruption. It skips complete matching copies and retries unfinished files from their start. A source that changes during the copy is left pending. A destination conflict is left in place. The optional free-space reserve is checked before starting the transfer. The verified manifest maps each matching archive copy to its planned source paths and excludes missing or conflicting copies. Keep it private and use it as input to source-side review. Cleanup requires a separately reviewed manifest and a fresh check for active dependencies.
