@@ -97,6 +97,32 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             migrate.export_verified(plan, receipt)
 
+    def test_migration_retains_sparse_allocation_and_trailing_zeroes(self):
+        name = 'sparse.bin'
+        zeroes = bytes(4 * 1024**2)
+        content = zeroes + b'payload' + zeroes
+        source = self.seed('a', name, content)
+        stamp = source.stat().st_mtime_ns
+        plan = self.plan()
+
+        self.assertEqual(migrate.run_plan(plan, 2, os.environ), 0)
+
+        archived = self.archive / 'a' / name
+        info = archived.stat()
+        self.assertEqual(info.st_size, len(content))
+        self.assertEqual(info.st_mtime_ns, stamp)
+        self.assertEqual(archived.read_bytes(), content)
+        # Some filesystems allocate a leading gap on write even when truncate extends sparsely.
+        with tempfile.NamedTemporaryFile(dir=self.archive) as probe:
+            probe.seek(len(zeroes))
+            probe.write(b'payload')
+            probe.truncate(len(content))
+            probe.flush()
+            os.fsync(probe.fileno())
+            probe_blocks = os.fstat(probe.fileno()).st_blocks
+        if probe_blocks * 512 < len(content) // 2:
+            self.assertLess(info.st_blocks * 512, len(content) // 2)
+
     def test_space_reserve_blocks_when_free_bytes_are_all_reserved(self):
         self.seed('a', 'new.bin', b'migrate')
         plan = self.plan()

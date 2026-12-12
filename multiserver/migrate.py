@@ -284,12 +284,17 @@ def publish(wire, destination, member, staging):
     target = target_path(destination, member)
     with tempfile.NamedTemporaryFile(dir=staging) as output:
         remaining = row[3]
+        zero_block = bytes(1024**2)
         while remaining:
-            block = wire.read(min(remaining, 4 * 1024**2))
+            block = wire.read(min(remaining, len(zero_block)))
             if not block:
                 raise ValueError('Short transfer')
-            output.write(block)
+            if block == zero_block[:len(block)]:
+                output.seek(len(block), os.SEEK_CUR)
+            else:
+                output.write(block)
             remaining -= len(block)
+        output.truncate(row[3])
         if json.loads(wire.readline(100)) != {'stable': True}:
             return 'source_changed_or_unreadable'
         output.flush()
