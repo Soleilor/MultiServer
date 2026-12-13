@@ -43,6 +43,18 @@ CFG="$HOME/.config/multiserver/cluster.json"
 
 该命令报告在线状态、主机名、CPU 数量与负载、`/proc/meminfo` 内存数据、GPU 利用率与显存、GPU 计算进程和配置的磁盘容量。GPU 数据通过 `nvidia-smi` 读取。节点没有 NVIDIA GPU、未安装驱动或查询超时时，GPU 列表为空，其他遥测仍可返回。
 
+服务器注册表可通过 CLI、REST、MCP 或 Cluster 页面维护。`cluster remove` 会停用节点，保留其配置以供历史任务查询，并在存在排队或运行任务时拒绝停用。要重新启用使用 `cluster enable`。调度器会在每轮读取最新配置。
+
+```bash
+"$MS" --config "$CFG" cluster list
+"$MS" --config "$CFG" cluster add node-46 --ssh-host CVAILab46 \
+  --audit-path /home/liq/Code --usage-path /home/liq/Code
+"$MS" --config "$CFG" cluster remove node-46
+"$MS" --config "$CFG" cluster enable node-46
+```
+
+REST 提供 `GET /api/cluster/nodes`、`POST /api/cluster/nodes`、`DELETE /api/cluster/nodes/{node_id}` 和 `POST /api/cluster/nodes/{node_id}/enable`。MCP 提供对应的 `list_cluster_nodes`、`add_cluster_node`、`remove_cluster_node` 和 `enable_cluster_node` 工具。节点配置只接受 SSH 别名及绝对路径，不接受密码或密钥。
+
 常驻某个 Worker 的数据可在私有集群配置中登记，例如 `"input_locations": {"raw-data-v1": "worker-a"}`。任务在 `inputs` 声明该 ID 后，只会在数据所在节点符合资源条件时分配。任务命令使用该节点上的数据路径。多个常驻输入必须能在同一个节点读取。
 
 在 Worker 的私有配置中设置 `"asset_registry_url": "http://lab-control:8766"` 后，`multiserver fetch ASSET_ID` 可查询控制端资产库，再通过 `storage.ssh_host` 和 `storage.root` 读取归档。已配置的静态资产 ID 仍优先匹配。已登记资产必须通过校验并位于归档根目录内。首次下载会校验 SHA-256，后续取用复用已校验的本地缓存。
@@ -73,6 +85,8 @@ SSH Worker 可在控制端私有节点配置中设置 worker_fetch_launcher（�
 `depends_on` 接受已存在任务的 ID。调度器只会在所有依赖任务成功后预留并启动后续任务；依赖任务声明了 outputs 时，还会等待产物校验归档完成。依赖任务仍在排队或运行时，任务保持排队；依赖失败或取消时，任务保持排队并在 Dashboard 标记为“依赖任务失败”；取消该任务并使用已成功的依赖 ID 重新提交。任务提交时拒绝不存在或重复的依赖 ID。`schedule` 读取实时集群状态，按 GPU 型号与数量、空闲显存、CPU、可用内存、临时盘和节点限制选择节点，并在 SQLite 事务中预留 GPU。已被外部 GPU 进程占用或已由队列预留的 GPU 不会重复分配。SSH 后端无法阻止未登记进程在预留后启动，因此共享集群的严格隔离仍需管理员配置 Slurm/cgroup。
 
 CPU、内存和 scratch 需求也会在同一 SQLite 原子事务中累计预留，任务结束或取消后释放。调度时 CPU 可用量按节点逻辑核心减去系统 1 分钟 load 和本平台预留量估算，内存和磁盘用实时 available 值扣除平台预留。SSH 后端无法为外部程序做强隔离。
+
+任务提供 `git_revision` 时，值必须是完整的 40 或 64 位 Git commit ID。启动前 Worker 会检查工作目录属于 Git 仓库、当前 `HEAD` 与指定提交一致，并且 Git 工作区没有未提交或未跟踪文件。随后 Worker 从该提交生成任务专属源码快照，在快照中的对应工作目录执行，产物也从这个目录归档。成功且无需归档产物，或产物已成功归档后，Worker 会删除该任务快照。失败或取消的任务快照会保留以便排查，后续保留期清理尚未实现。任务日志和状态保留在 `worker_state_dir`。含 Git submodule 的提交或未展开的 Git LFS 指针暂不支持快照，任务会在启动前失败。未提供 `git_revision` 的旧工作流继续在原始工作目录运行，来源状态不会被标记为已验证。快照任务进程可通过 `MULTISERVER_GIT_REVISION` 与 `MULTISERVER_SOURCE_SNAPSHOT` 环境变量读取固定版本和快照路径。
 
 任务 YAML 的执行字段使用参数数组，避免 shell 字符串拼接：
 
@@ -138,7 +152,7 @@ API 使用 `POST /api/jobs/sweep` 提交相同结构。MCP 提供 `submit_parame
 ```
 
 
-清理器只遍历私有配置中明确列出的 `managed_cache_roots`。候选文件必须超过 `cleanup_retention_days`（默认 30 天），与已验证 canonical asset 校验值相同，且没有队列任务、运行任务或 pin 引用。清理计划包含精确路径、大小、inode、mtime 和 SHA-256，执行前会重新检查文件、资产副本及活跃引用，并用 `lsof` 或 `fuser` 确认文件没有打开句柄。
+缓存文件清理只遍历私有配置中明确列出的 `managed_cache_roots`。文件必须超过 `cleanup_retention_days`（默认 30 天），与已验证 canonical asset 校验值相同，且没有任务或 pin 引用。清理计划包含精确路径、大小、inode、mtime 和 SHA-256，执行前会重新检查文件、资产副本及活跃引用，并用 `lsof` 或 `fuser` 确认文件没有打开句柄。相同计划也会列出超过保留期的失败或取消任务源码快照，但仅当 Worker 确认进程已退出且原 Git 提交仍可读取时才允许列入。快照清理会重新核对任务状态、路径、提交和保留时间，并保留任务日志与状态。
 
 ```bash
 "$MS" --config "$CFG" storage cleanup --dry-run
@@ -156,7 +170,7 @@ export MULTISERVER_CONFIG="$HOME/.config/multiserver/cluster.json"
 multiserver-api
 ```
 
-提供 `/api/cluster`、`/api/jobs`、任务状态、提交、取消、重试、日志、资源预留和执行接口，以及 `/api/experiments/compare` 和 `/api/assets` 检索、登记、详情和 pin 接口。绑定集群网卡时，能访问该网卡的客户端可直接调用 API。
+提供 `/api/cluster`、集群节点注册与停用接口、`/api/jobs`、任务状态、提交、取消、重试、日志、资源预留和执行接口，以及 `/api/experiments/compare` 和 `/api/assets` 检索、登记、详情和 pin 接口。绑定集群网卡时，能访问该网卡的客户端可直接调用 API。 Dashboard 的“实验对比”页面可输入至少两个任务或实验 ID，查看归档数值指标、配置、来源版本和复现命令。“Codex Gateway”页面展示 API 地址、CLI 与 MCP 配置、任务模板和最近提交记录。
 
 在浏览器打开 `http://192.0.2.45:8766/` 使用 Dashboard。页面直接读取节点、任务和资产数据，不需要先登录。
 
@@ -174,7 +188,7 @@ REST API 的资产登记接受调用者提供的校验值，并将校验状态�
 
 ## MCP Server
 
-`multiserver-mcp` exposes the same cluster, task, experiment, asset and archive operations over MCP stdio. Set `MULTISERVER_CONFIG` in the MCP host environment to the private cluster configuration. Read-only tools are annotated read-only. Task submission, execution, cancellation, archive publishing and exact-manifest cleanup are separate write tools. Cleanup previews the full manifest and requires an exact plan ID confirmation before removal.
+`multiserver-mcp` exposes cluster status and node management, task, experiment, asset and archive operations over MCP stdio. Set `MULTISERVER_CONFIG` in the MCP host environment to the private cluster configuration. Read-only tools are annotated read-only. Task submission, execution, cancellation, archive publishing and exact-manifest cleanup are separate write tools. Cleanup previews the full manifest and requires an exact plan ID confirmation before removal.
 
 Example Codex MCP server entry:
 

@@ -31,6 +31,7 @@ from .lifecycle import CleanupManager
 from .projects import list_projects
 from .sweeps import expand_parameter_sweep
 from .weft_backend import WeftBackend
+from .node_registry import NodeRegistry
 
 
 ENDPOINT_SOURCE = Path(__file__).with_name("endpoint.py")
@@ -132,7 +133,14 @@ def transfer(source, target, *, host=None, upload=False, resume=False, password=
         subprocess.run(args, check=True, stdout=sys.stderr, env=environment)
 
 
+def active_nodes(config):
+    return {node_id: node for node_id, node in config.get("nodes", {}).items()
+            if node.get("enabled", True)}
+
+
 def audit(config, password=None):
+    nodes = active_nodes(config)
+
     def inspect(item):
         node_id, node = item
         try:
@@ -145,7 +153,7 @@ def audit(config, password=None):
             return node_id, {"error": str(exc)}
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        return dict(pool.map(inspect, config["nodes"].items()))
+        return dict(pool.map(inspect, nodes.items()))
 
 
 def worker_cache_inventory(config, password=None):
@@ -153,6 +161,7 @@ def worker_cache_inventory(config, password=None):
     if days < 1:
         raise ValueError("cleanup retention_days must be at least one")
     scanned_at = time.time()
+    nodes = active_nodes(config)
 
     def inspect(item):
         node_id, node = item
@@ -167,11 +176,13 @@ def worker_cache_inventory(config, password=None):
         return node_id, report
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        nodes = dict(pool.map(inspect, config["nodes"].items()))
+        nodes = dict(pool.map(inspect, nodes.items()))
     return {"scanned_at": scanned_at, "retention_days": days, "nodes": nodes}
 
 
 def cluster_status(config, password=None):
+    nodes = active_nodes(config)
+
     def inspect(item):
         node_id, node = item
         try:
@@ -186,7 +197,7 @@ def cluster_status(config, password=None):
             return node_id, {"node_id": node_id, "status": "offline", "error": str(exc)}
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        return dict(pool.map(inspect, config["nodes"].items()))
+        return dict(pool.map(inspect, nodes.items()))
 
 
 def node_for_job(config, job):
@@ -264,6 +275,13 @@ def run_next_job(config, queue, password=None):
             host = node.get("weft_host") or node.get("ssh_host")
             if not host:
                 raise ValueError(f"No Weft host configured for node {job['assigned_node']}")
+            if spec.get("git_revision"):
+                ssh_host = node.get("ssh_host") or host
+                call_endpoint(
+                    ssh_host, "verify_git_revision", password=password,
+                    working_directory=spec.get("working_directory"),
+                    git_revision=spec["git_revision"],
+                )
             remote = backend.submit(
                 spec, host, job["job_id"],
                 gpu_indices=job.get("reserved_gpu_indices", []),
@@ -295,10 +313,13 @@ def run_next_job(config, queue, password=None):
             job_id=job["job_id"], command=spec.get("command"),
             working_directory=spec.get("working_directory"), env=env,
             state_dir=state_dir, gpu_indices=job.get("reserved_gpu_indices", []),
+            git_revision=spec.get("git_revision"),
         )
         return queue.start(
             job["job_id"], job["assigned_node"], remote["worker_pid"],
             remote["state_path"], remote["log_path"],
+            execution_working_directory=remote.get("execution_working_directory"),
+            source_snapshot_path=remote.get("source_snapshot_path"),
         )
     except Exception as exc:
         if remote is not None and remote.get("worker_pid"):
@@ -313,11 +334,22 @@ def run_next_job(config, queue, password=None):
         raise
 
 
-def scheduler_loop(config, database, interval=20, password=None, stop_when_idle=False):
+def scheduler_loop(config, database, interval=20, password=None, stop_when_idle=False, config_path=None):
     if interval < 1:
         raise ValueError("scheduler interval must be at least one second")
     queue = JobQueue(database)
     while True:
+        if config_path is not None:
+            try:
+                latest_config = json.loads(Path(config_path).read_text())
+                if not isinstance(latest_config, dict):
+                    raise ValueError("Cluster configuration must be a JSON object")
+                config.clear()
+                config.update(latest_config)
+            except (OSError, ValueError) as exc:
+                print(json.dumps({"event": "config_reload_error", "error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+                time.sleep(interval)
+                continue
         for job in queue.list(limit=100):
             if job["state"] == "running" or job["state"] == "succeeded":
                 refresh_job(config, queue, job, password=password)
@@ -377,6 +409,25 @@ def refresh_job(config, queue, job, password=None):
                 job = queue.set_artifact_archive(
                     job["job_id"], "failed", error=str(exc)
                 )
+    snapshot_ready_for_cleanup = (
+        job["state"] == "succeeded"
+        and job.get("source_snapshot_path")
+        and (not job["spec"].get("outputs") or job.get("artifact_archive_status") == "uploaded")
+        and job.get("source_snapshot_status") != "cleaned"
+    )
+    if snapshot_ready_for_cleanup:
+        try:
+            node = node_for_job(config, job)
+            call_endpoint(
+                node["ssh_host"], "cleanup_git_snapshot", password=password,
+                job_id=job["job_id"], state_dir=str(Path(job["remote_state_path"]).parent),
+                state_path=job["remote_state_path"],
+            )
+            job = queue.set_source_snapshot_status(job["job_id"], "cleaned")
+        except Exception as exc:
+            job = queue.set_source_snapshot_status(
+                job["job_id"], "cleanup_failed", error=str(exc),
+            )
     return job
 
 
@@ -386,7 +437,7 @@ def archive_job_outputs(config, queue, job, password=None, claimed=False):
     if not outputs:
         return queue.set_artifact_archive(job["job_id"], "not_requested")
     node = node_for_job(config, job)
-    working_directory = spec.get("working_directory")
+    working_directory = job.get("execution_working_directory") or spec.get("working_directory")
     if not working_directory or not Path(working_directory).is_absolute():
         raise ValueError("Artifact upload requires an absolute working_directory")
     run_id = "job-" + job["job_id"]
@@ -682,6 +733,20 @@ def parser():
     cluster = commands.add_parser("cluster", help="inspect registered compute nodes")
     cluster_commands = cluster.add_subparsers(dest="cluster_command", required=True)
     cluster_commands.add_parser("status", help="read live CPU, memory, GPU and disk status")
+    cluster_commands.add_parser("list", help="list configured and disabled nodes")
+    add_node = cluster_commands.add_parser("add", help="register a worker node")
+    add_node.add_argument("node_id")
+    add_node.add_argument("--ssh-host", required=True)
+    add_node.add_argument("--audit-path", action="append", required=True)
+    add_node.add_argument("--usage-path", action="append", default=[])
+    add_node.add_argument("--worker-state-dir")
+    add_node.add_argument("--worker-asset-cache")
+    add_node.add_argument("--worker-fetch-launcher")
+    add_node.add_argument("--weft-host")
+    remove_node = cluster_commands.add_parser("remove", help="deactivate a node after active jobs finish")
+    remove_node.add_argument("node_id")
+    enable_node = cluster_commands.add_parser("enable", help="reactivate a configured node")
+    enable_node.add_argument("node_id")
     jobs = commands.add_parser("jobs", help="submit and inspect persistent experiment jobs")
     job_commands = jobs.add_subparsers(dest="jobs_command", required=True)
     submit = job_commands.add_parser("submit", help="submit a YAML experiment specification")
@@ -736,7 +801,7 @@ def parser():
     storage = commands.add_parser("storage", help="audit and manage configured local caches")
     storage_commands = storage.add_subparsers(dest="storage_command", required=True)
     storage_commands.add_parser("cache-inventory", help="report worker cache usage and file age")
-    cleanup = storage_commands.add_parser("cleanup", help="preview or apply an exact cache cleanup manifest")
+    cleanup = storage_commands.add_parser("cleanup", help="preview or apply an exact cache and expired snapshot cleanup manifest")
     cleanup_mode = cleanup.add_mutually_exclusive_group(required=True)
     cleanup_mode.add_argument("--dry-run", action="store_true")
     cleanup_mode.add_argument("--apply", metavar="PLAN_ID")
@@ -766,11 +831,12 @@ def main():
         if args.command == "storage" and args.storage_command == "cache-inventory":
             result = worker_cache_inventory(config, password=password)
         elif args.command == "storage":
-            if not config.get("managed_cache_roots"):
-                raise ValueError("Configure managed_cache_roots before running cleanup")
+            if not config.get("managed_cache_roots") and not config.get("nodes"):
+                raise ValueError("Configure managed_cache_roots or worker nodes before running cleanup")
             cleaner = CleanupManager(
-                database, config["managed_cache_roots"],
+                database, config.get("managed_cache_roots", []),
                 config.get("cleanup_retention_days", 30), config.get("cleanup_plan_dir"),
+                snapshot_config=config, password=password,
             )
             if args.dry_run:
                 result = cleaner.preview()
@@ -784,7 +850,7 @@ def main():
         elif args.command == "scheduler":
             result = scheduler_loop(
                 config, database, interval=args.interval, password=password,
-                stop_when_idle=args.once,
+                stop_when_idle=args.once, config_path=args.config,
             )
         elif args.command == "assets":
             if args.assets_command == "register":
@@ -857,7 +923,31 @@ def main():
                 cluster = cluster_status(config, password=password)
                 result = queue.reserve_next(cluster, config.get("input_locations"))
         elif args.command == "cluster":
-            result = cluster_status(config, password=password)
+            nodes = NodeRegistry(args.config, database)
+            if args.cluster_command == "list":
+                result = nodes.list()
+            elif args.cluster_command == "add":
+                node = {
+                    "ssh_host": args.ssh_host,
+                    "audit_paths": args.audit_path,
+                    "usage_paths": args.usage_path,
+                }
+                for field, value in (
+                    ("worker_state_dir", args.worker_state_dir),
+                    ("worker_asset_cache", args.worker_asset_cache),
+                    ("worker_fetch_launcher", args.worker_fetch_launcher),
+                    ("weft_host", args.weft_host),
+                ):
+                    if value is not None:
+                        node[field] = value
+                nodes.add(args.node_id, node)
+                result = nodes.list()
+            elif args.cluster_command == "remove":
+                result = nodes.disable(args.node_id)
+            elif args.cluster_command == "enable":
+                result = nodes.enable(args.node_id)
+            else:
+                result = cluster_status(config, password=password)
         elif args.command == "audit":
             result = audit(config, password=password)
         elif args.command == "fetch":
@@ -872,7 +962,7 @@ def main():
                 root=str(absolute_path(archive["root"])), run_id=identifier(args.run_id),
             )
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        if args.command == "cluster" and any(
+        if args.command == "cluster" and args.cluster_command == "status" and any(
             node.get("status") != "online" for node in result.values()
         ):
             return 1

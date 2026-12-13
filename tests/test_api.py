@@ -30,10 +30,58 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/health").status_code, 200)
         self.assertIn("科研计算总览", self.client.get("/").text)
         self.assertIn("STORAGE LIFECYCLE", self.client.get("/").text)
+        self.assertIn("添加计算服务器", self.client.get("/").text)
         self.assertEqual(self.client.get("/dashboard/app.js").status_code, 200)
         response = self.client.get("/api/cluster")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {})
+
+
+    def test_cluster_node_management_persists_and_refreshes_live_config(self):
+        created = self.client.post("/api/cluster/nodes", json={
+            "node_id": "node-a", "ssh_host": "lab-a", "audit_paths": ["/srv/data"],
+        })
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertEqual(self.client.get("/api/cluster/nodes").json()[0]["node_id"], "node-a")
+        with patch("multiserver.api.cluster_status", return_value={"node-a": {"status": "online"}}):
+            cluster = self.client.get("/api/cluster").json()
+        self.assertEqual(cluster["node-a"]["status"], "online")
+        removed = self.client.delete("/api/cluster/nodes/node-a")
+        self.assertEqual(removed.status_code, 200, removed.text)
+        self.assertEqual(self.client.get("/api/cluster").json(), {})
+        self.assertFalse(self.client.get("/api/cluster/nodes").json()[0]["enabled"])
+        enabled = self.client.post("/api/cluster/nodes/node-a/enable")
+        self.assertEqual(enabled.status_code, 200, enabled.text)
+        self.assertTrue(self.client.get("/api/cluster/nodes").json()[0]["enabled"])
+
+    def test_cluster_node_registration_rejects_credentials_and_duplicate_ids(self):
+        credentials = self.client.post("/api/cluster/nodes", json={
+            "node_id": "node-a", "ssh_host": "lab-a", "audit_paths": ["/srv/data"],
+            "password": "must-not-be-stored",
+        })
+        self.assertEqual(credentials.status_code, 422)
+        registered = self.client.post("/api/cluster/nodes", json={
+            "node_id": "node-a", "ssh_host": "lab-a", "audit_paths": ["/srv/data"],
+        })
+        self.assertEqual(registered.status_code, 201)
+        duplicate = self.client.post("/api/cluster/nodes", json={
+            "node_id": "node-a", "ssh_host": "other-host", "audit_paths": ["/srv/other"],
+        })
+        self.assertEqual(duplicate.status_code, 409)
+        self.assertEqual(self.client.get("/api/cluster/nodes").json()[0]["ssh_host"], "lab-a")
+
+    def test_cluster_node_removal_returns_conflict_for_active_jobs(self):
+        created = self.client.post("/api/cluster/nodes", json={
+            "node_id": "node-a", "ssh_host": "lab-a", "audit_paths": ["/srv/data"],
+        })
+        self.assertEqual(created.status_code, 201, created.text)
+        job = self.queue.submit({"name": "waiting", "command": ["true"]})
+        import sqlite3
+        with sqlite3.connect(self.queue.database) as connection:
+            connection.execute("UPDATE jobs SET assigned_node='node-a' WHERE job_id=?", (job["job_id"],))
+        response = self.client.delete("/api/cluster/nodes/node-a")
+        self.assertEqual(response.status_code, 409)
+        self.assertTrue(self.client.get("/api/cluster/nodes").json()[0]["enabled"])
 
     def test_projects_merges_asset_and_job_ids_beyond_the_recent_job_window(self):
         self.queue.submit({"name": "old", "project": "old-project"})

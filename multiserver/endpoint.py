@@ -8,13 +8,17 @@ import os
 from pathlib import Path
 import re
 import signal
+import shutil
 import stat
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 
 
 _LOCAL_WORKERS = []
+_GIT_LFS_POINTER = b"version https://git-lfs.github.com/spec/v1"
 
 
 def digest(path):
@@ -125,6 +129,277 @@ def _write_json(path, data):
     os.replace(str(temporary), str(path))
 
 
+def verify_git_revision(data):
+    working_directory = Path(data["working_directory"]).expanduser().resolve(strict=True)
+    revision = data.get("git_revision")
+    if not isinstance(revision, str) or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", revision):
+        raise ValueError("git_revision must be a full Git commit ID")
+
+    try:
+        repository_root = Path(subprocess.check_output(
+            ["git", "-C", str(working_directory), "rev-parse", "--show-toplevel"],
+            universal_newlines=True, stderr=subprocess.DEVNULL, timeout=15,
+        ).strip()).resolve(strict=True)
+        head = subprocess.check_output(
+            ["git", "-C", str(repository_root), "rev-parse", "--verify", "HEAD^{commit}"],
+            universal_newlines=True, stderr=subprocess.DEVNULL, timeout=15,
+        ).strip().lower()
+        requested = subprocess.check_output(
+            ["git", "-C", str(repository_root), "rev-parse", "--verify", revision + "^{commit}"],
+            universal_newlines=True, stderr=subprocess.DEVNULL, timeout=15,
+        ).strip().lower()
+        tree = subprocess.check_output(
+            ["git", "-C", str(repository_root), "ls-tree", "-r", requested],
+            universal_newlines=True, stderr=subprocess.DEVNULL, timeout=30,
+        )
+        changes = subprocess.check_output(
+            ["git", "-C", str(repository_root), "status", "--porcelain", "--untracked-files=normal"],
+            universal_newlines=True, stderr=subprocess.DEVNULL, timeout=30,
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("Could not verify the requested Git source revision") from exc
+
+    try:
+        working_directory.relative_to(repository_root)
+    except ValueError as exc:
+        raise ValueError("working_directory is outside the Git repository") from exc
+    if head != requested:
+        raise ValueError("Git HEAD does not match git_revision")
+    if changes:
+        raise ValueError("Git working tree has uncommitted or untracked changes")
+    return {
+        "repository_root": str(repository_root),
+        "working_directory": str(working_directory),
+        "revision": head,
+        "clean": True,
+        "has_submodules": any(line.startswith("160000 commit ") for line in tree.splitlines()),
+    }
+
+
+def _extract_git_archive(repository_root, revision, destination):
+    process = subprocess.Popen(
+        ["git", "-C", str(repository_root), "archive", "--format=tar", revision],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        with tarfile.open(fileobj=process.stdout, mode="r|") as archive:
+            for member in archive:
+                relative = Path(member.name)
+                if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+                    raise ValueError("Git archive contains an unsafe path")
+                target = destination.joinpath(*relative.parts)
+                current = destination
+                for part in relative.parts[:-1]:
+                    current = current / part
+                    if current.is_symlink():
+                        raise ValueError("Git archive path traverses a symlink")
+                    if current.exists() and not current.is_dir():
+                        raise ValueError("Git archive path traverses a non-directory")
+                    current.mkdir(exist_ok=True)
+                if member.isdir():
+                    target.mkdir(exist_ok=True)
+                    continue
+                if member.issym():
+                    link = Path(member.linkname)
+                    if link.is_absolute():
+                        raise ValueError("Git archive contains an absolute symlink")
+                    resolved_link = (target.parent / link).resolve(strict=False)
+                    try:
+                        resolved_link.relative_to(destination.resolve())
+                    except ValueError as exc:
+                        raise ValueError("Git archive symlink leaves the source snapshot") from exc
+                    target.symlink_to(member.linkname)
+                    continue
+                if not member.isreg():
+                    raise ValueError("Git archive contains an unsupported file type")
+                source = archive.extractfile(member)
+                if source is None:
+                    raise ValueError("Git archive contains an unreadable file")
+                with source, target.open("xb") as output:
+                    first_chunk = source.read(128)
+                    if first_chunk.startswith(_GIT_LFS_POINTER):
+                        raise ValueError("Git source snapshot does not yet support Git LFS files")
+                    output.write(first_chunk)
+                    shutil.copyfileobj(source, output, length=1024 * 1024)
+                target.chmod(member.mode & 0o777)
+        error = process.stderr.read().decode("utf-8", errors="replace")
+        if process.wait() != 0:
+            raise ValueError("Could not create Git source snapshot: " + error.strip())
+    except Exception:
+        process.kill()
+        process.wait()
+        raise
+    finally:
+        if process.stdout:
+            process.stdout.close()
+        if process.stderr:
+            process.stderr.close()
+
+
+def create_git_snapshot(data):
+    job_id = data["job_id"]
+    if not re.fullmatch(r"[0-9a-f-]{36}", job_id):
+        raise ValueError("Invalid job ID")
+    verified = verify_git_revision(data)
+    if verified["has_submodules"]:
+        raise ValueError("Git source snapshots do not yet support submodules")
+    state_dir = Path(data["state_dir"]).expanduser().resolve()
+    snapshots_dir = state_dir / "snapshots"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    if snapshots_dir.is_symlink():
+        raise ValueError("Worker source snapshot directory cannot be a symlink")
+    snapshots_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_root = snapshots_dir / job_id
+    if snapshot_root.is_symlink():
+        raise ValueError("Existing job source snapshot cannot be a symlink")
+    marker = snapshot_root / ".multiserver-source.json"
+    working_directory = Path(verified["working_directory"])
+    relative_working_directory = working_directory.relative_to(verified["repository_root"])
+    if snapshot_root.exists():
+        if not marker.is_file():
+            raise ValueError("Existing job source snapshot has no metadata")
+        metadata = json.loads(marker.read_text())
+        if metadata.get("revision") != verified["revision"] or metadata.get("working_directory") != relative_working_directory.as_posix():
+            raise ValueError("Existing job source snapshot does not match this job")
+        return {
+            "snapshot_root": str(snapshot_root),
+            "working_directory": str(snapshot_root / relative_working_directory),
+            "revision": verified["revision"],
+        }
+
+    temporary = Path(tempfile.mkdtemp(prefix="." + job_id + "-", dir=str(snapshots_dir)))
+    try:
+        _extract_git_archive(verified["repository_root"], verified["revision"], temporary)
+        marker = temporary / ".multiserver-source.json"
+        if marker.exists() or marker.is_symlink():
+            raise ValueError("Git source contains a reserved ResearchHub metadata path")
+        marker.write_text(json.dumps({
+            "revision": verified["revision"],
+            "working_directory": relative_working_directory.as_posix(),
+            "repository_root": verified["repository_root"],
+        }, sort_keys=True))
+        try:
+            os.rename(str(temporary), str(snapshot_root))
+        except FileExistsError:
+            shutil.rmtree(temporary)
+            return create_git_snapshot(data)
+    except Exception:
+        if temporary.exists():
+            shutil.rmtree(temporary)
+        raise
+    return {
+        "snapshot_root": str(snapshot_root),
+        "working_directory": str(snapshot_root / relative_working_directory),
+        "revision": verified["revision"],
+    }
+
+
+def _validated_snapshot_state(data, allowed_statuses):
+    job_id = data["job_id"]
+    if not re.fullmatch(r"[0-9a-f-]{36}", job_id):
+        raise ValueError("Invalid job ID")
+    state_dir = Path(data["state_dir"]).expanduser().resolve(strict=True)
+    state_path = Path(data["state_path"]).expanduser().resolve(strict=True)
+    if state_path.parent != state_dir or state_path.name != job_id + ".json":
+        raise ValueError("Job state path is outside the configured state directory")
+    state = json.loads(state_path.read_text())
+    if state.get("job_id") != job_id or state.get("status") not in allowed_statuses:
+        raise ValueError("Source snapshot state is not eligible for cleanup")
+    if _process_alive(state.get("worker_pid")):
+        raise ValueError("Source snapshot cleanup requires the worker process to exit")
+    if _process_alive(state.get("pid")):
+        raise ValueError("Source snapshot cleanup requires the experiment process to exit")
+    snapshot_root = state_dir / "snapshots" / job_id
+    recorded_root = state.get("source_snapshot")
+    if not recorded_root:
+        raise ValueError("Job has no recorded source snapshot")
+    if (state_dir / "snapshots").is_symlink():
+        raise ValueError("Worker source snapshot directory cannot be a symlink")
+    if Path(recorded_root).resolve(strict=False) != snapshot_root:
+        raise ValueError("Recorded source snapshot path is invalid")
+    if snapshot_root.is_symlink():
+        raise ValueError("Source snapshot is not a regular directory")
+    if not snapshot_root.exists():
+        return {
+            "job_id": job_id, "state": state, "state_dir": state_dir,
+            "state_path": state_path, "snapshot_root": snapshot_root,
+            "metadata": {}, "rebuildable": False, "snapshot_exists": False,
+        }
+    if not snapshot_root.is_dir():
+        raise ValueError("Source snapshot is not a regular directory")
+    marker = snapshot_root / ".multiserver-source.json"
+    if marker.is_symlink() or not marker.is_file():
+        raise ValueError("Source snapshot metadata is missing or unsafe")
+    metadata = json.loads(marker.read_text())
+    if not isinstance(metadata, dict) or not re.fullmatch(
+        r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", str(metadata.get("revision", "")),
+    ):
+        raise ValueError("Source snapshot metadata is invalid")
+    if state.get("git_revision") != metadata.get("revision"):
+        raise ValueError("Source snapshot revision does not match worker state")
+    repository_root = metadata.get("repository_root")
+    rebuildable = False
+    if isinstance(repository_root, str):
+        try:
+            subprocess.run(
+                ["git", "-C", repository_root, "cat-file", "-e", metadata["revision"] + "^{commit}"],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+            )
+            rebuildable = True
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, KeyError):
+            pass
+    return {
+        "job_id": job_id, "state": state, "state_dir": state_dir,
+        "state_path": state_path, "snapshot_root": snapshot_root,
+        "metadata": metadata, "rebuildable": rebuildable, "snapshot_exists": True,
+    }
+
+
+def inspect_git_snapshot(data):
+    info = _validated_snapshot_state(data, {"failed", "cancelled"})
+    state = info["state"]
+    allocated_bytes = None
+    try:
+        output = subprocess.check_output(
+            ["du", "-skx", str(info["snapshot_root"])],
+            universal_newlines=True, stderr=subprocess.DEVNULL, timeout=60,
+        )
+        allocated_bytes = int(output.split()[0]) * 1024
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, IndexError):
+        pass
+    return {
+        "job_id": info["job_id"], "status": state["status"],
+        "finished_at": state.get("finished_at"),
+        "snapshot_path": str(info["snapshot_root"]),
+        "revision": info["metadata"].get("revision"),
+        "allocated_bytes": allocated_bytes,
+        "rebuildable": info["rebuildable"],
+        "snapshot_exists": info["snapshot_exists"],
+    }
+
+
+def cleanup_git_snapshot(data):
+    job_id = data["job_id"]
+    # Successful snapshots are reclaimed after artifact archival. Failed and
+    # cancelled snapshots require an expired retention window and rebuildable source.
+    info = _validated_snapshot_state(data, {"succeeded", "failed", "cancelled"})
+    state = info["state"]
+    expected_path = data.get("snapshot_path")
+    if expected_path is not None and str(info["snapshot_root"]) != expected_path:
+        raise ValueError("Source snapshot path changed since preview")
+    if not info["snapshot_exists"]:
+        return {"cleaned": True, "already_removed": True}
+    if state.get("status") != "succeeded":
+        retention_before = data.get("retention_before")
+        finished_at = info["state"].get("finished_at")
+        if not isinstance(retention_before, (int, float)) or not isinstance(finished_at, (int, float)) or finished_at > retention_before:
+            raise ValueError("Failed source snapshot has not reached its retention deadline")
+        if not info["rebuildable"]:
+            raise ValueError("Source revision is unavailable for reconstruction")
+    shutil.rmtree(info["snapshot_root"])
+    return {"cleaned": True, "already_removed": False}
+
+
 def launch_job(data):
     job_id = data["job_id"]
     if not re.fullmatch(r"[0-9a-f-]{36}", job_id):
@@ -136,12 +411,12 @@ def launch_job(data):
     if not cwd.is_dir():
         raise ValueError("Job working_directory must be an existing directory")
     state_dir = Path(data["state_dir"]).expanduser().resolve()
+    source_revision = data.get("git_revision")
     environment = data.get("env", {})
     if not isinstance(environment, dict) or not all(
         isinstance(key, str) and isinstance(value, str) for key, value in environment.items()
     ):
         raise ValueError("Job env must map strings to strings")
-    state_dir.mkdir(parents=True, exist_ok=True)
     state_path = state_dir / (job_id + ".json")
     log_path = state_dir / (job_id + ".log")
     if state_path.exists():
@@ -149,10 +424,22 @@ def launch_job(data):
         if existing.get("job_id") != job_id:
             raise ValueError("Remote job state collision")
         return existing
+    source_snapshot = None
+    execution_cwd = cwd
+    if source_revision is not None:
+        source_snapshot = create_git_snapshot({
+            "job_id": job_id, "working_directory": str(cwd),
+            "git_revision": source_revision, "state_dir": str(state_dir),
+        })
+        execution_cwd = Path(source_snapshot["working_directory"])
+    else:
+        state_dir.mkdir(parents=True, exist_ok=True)
     payload = {
         "job_id": job_id,
         "command": command,
-        "cwd": str(cwd),
+        "cwd": str(execution_cwd),
+        "source_snapshot": source_snapshot["snapshot_root"] if source_snapshot else None,
+        "git_revision": source_snapshot["revision"] if source_snapshot else None,
         "env": data.get("env", {}),
         "state_path": str(state_path),
         "log_path": str(log_path),
@@ -174,22 +461,25 @@ def handle_cancel(signum, frame):
     if child[0] is not None and child[0].poll() is None:
         child[0].send_signal(signum)
 signal.signal(signal.SIGTERM, handle_cancel)
-write_state({"job_id":p["job_id"],"status":"starting","host":os.uname().nodename,"worker_pid":os.getpid(),"started_at":time.time()})
+write_state({"job_id":p["job_id"],"status":"starting","host":os.uname().nodename,"worker_pid":os.getpid(),"execution_cwd":p["cwd"],"source_snapshot":p["source_snapshot"],"git_revision":p["git_revision"],"started_at":time.time()})
 environment = os.environ.copy()
 environment.update(p["env"])
+if p["git_revision"]:
+    environment["MULTISERVER_GIT_REVISION"] = p["git_revision"]
+    environment["MULTISERVER_SOURCE_SNAPSHOT"] = p["source_snapshot"]
 if p["gpu_indices"]:
     environment["CUDA_VISIBLE_DEVICES"] = ",".join(str(index) for index in p["gpu_indices"])
 with open(p["log_path"], "ab", buffering=0) as log:
     try:
         process = subprocess.Popen(p["command"], cwd=p["cwd"], env=environment, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
     except Exception as error:
-        write_state({"job_id":p["job_id"],"status":"failed","host":os.uname().nodename,"worker_pid":os.getpid(),"error":str(error),"log_path":p["log_path"],"finished_at":time.time()})
+        write_state({"job_id":p["job_id"],"status":"failed","host":os.uname().nodename,"worker_pid":os.getpid(),"execution_cwd":p["cwd"],"source_snapshot":p["source_snapshot"],"git_revision":p["git_revision"],"error":str(error),"log_path":p["log_path"],"finished_at":time.time()})
         raise SystemExit(1)
     child[0] = process
-    write_state({"job_id":p["job_id"],"status":"running","host":os.uname().nodename,"pid":process.pid,"worker_pid":os.getpid(),"log_path":p["log_path"],"started_at":time.time()})
+    write_state({"job_id":p["job_id"],"status":"running","host":os.uname().nodename,"pid":process.pid,"worker_pid":os.getpid(),"execution_cwd":p["cwd"],"source_snapshot":p["source_snapshot"],"git_revision":p["git_revision"],"log_path":p["log_path"],"started_at":time.time()})
     exit_code = process.wait()
 final_status = "cancelled" if cancelled[0] else ("succeeded" if exit_code == 0 else "failed")
-write_state({"job_id":p["job_id"],"status":final_status,"host":os.uname().nodename,"pid":process.pid,"worker_pid":os.getpid(),"exit_code":exit_code,"log_path":p["log_path"],"finished_at":time.time()})
+write_state({"job_id":p["job_id"],"status":final_status,"host":os.uname().nodename,"pid":process.pid,"worker_pid":os.getpid(),"execution_cwd":p["cwd"],"source_snapshot":p["source_snapshot"],"git_revision":p["git_revision"],"exit_code":exit_code,"log_path":p["log_path"],"finished_at":time.time()})
 '''
     with open(os.devnull, "wb") as null:
         worker = subprocess.Popen(
@@ -201,6 +491,8 @@ write_state({"job_id":p["job_id"],"status":final_status,"host":os.uname().nodena
     return {
         "job_id": job_id, "status": "starting", "worker_pid": worker.pid,
         "state_path": str(state_path), "log_path": str(log_path),
+        "execution_working_directory": str(execution_cwd),
+        "source_snapshot_path": source_snapshot["snapshot_root"] if source_snapshot else None,
     }
 
 
@@ -417,6 +709,12 @@ def dispatch(operation, data):
         return telemetry(data["roots"])
     if operation == "launch_job":
         return launch_job(data)
+    if operation == "verify_git_revision":
+        return verify_git_revision(data)
+    if operation == "cleanup_git_snapshot":
+        return cleanup_git_snapshot(data)
+    if operation == "inspect_git_snapshot":
+        return inspect_git_snapshot(data)
     if operation == "job_status":
         return job_status(data)
     if operation == "cancel_job":

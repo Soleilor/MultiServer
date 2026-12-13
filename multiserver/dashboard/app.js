@@ -1,6 +1,6 @@
 (() => {
   const $ = (selector) => document.querySelector(selector);
-  const state = { page: 'overview', jobs: [], assets: [], nodes: {}, jobState: '', cleanupPlan: null, busy: false };
+  const state = { page: 'overview', jobs: [], assets: [], nodes: {}, configuredNodes: [], jobState: '', cleanupPlan: null, busy: false };
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   const bytes = (value) => {
     if (value == null) return '—';
@@ -9,7 +9,7 @@
     return amount.toFixed(unit ? 1 : 0) + ' ' + units[unit];
   };
   const date = (value) => value ? new Date(Number(value) * 1000).toLocaleString('zh-CN', {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}) : '—';
-  const statusLabel = {online:'在线',offline:'离线',queued:'排队中',running:'运行中',succeeded:'已完成',failed:'失败',cancelled:'已取消',orphaned:'需检查'};
+  const statusLabel = {online:'在线',offline:'离线',enabled:'已启用',disabled:'已停用',queued:'排队中',running:'运行中',succeeded:'已完成',failed:'失败',cancelled:'已取消',orphaned:'需检查'};
   const pill = (status) => `<span class="status-pill ${esc(status)}">${esc(statusLabel[status] || status || '未知')}</span>`;
   async function api(path, options = {}, write = false) {
     const response = await fetch(path, { ...options, headers: { ...(options.body ? {'Content-Type':'application/json'} : {}), ...(options.headers || {}) } });
@@ -57,6 +57,7 @@
     const entries = Object.entries(state.nodes);
     $('#cluster-count').textContent = `${entries.filter(([,n]) => n.status === 'online').length} / ${entries.length} 在线`;
     $('#cluster-grid').innerHTML = entries.map(([id,node]) => nodeCard(id,node)).join('') || '<div class="panel empty">暂无服务器数据</div>';
+    $('#cluster-configured-list').innerHTML = state.configuredNodes.map(node => `<div class="node-row configured-node"><div><div class="node-title">${esc(node.node_id)} · ${esc(node.ssh_host)}</div><div class="node-host">${esc((node.audit_paths || []).join(', '))}</div></div>${pill(node.enabled ? 'enabled' : 'disabled')}<button class="small-button" data-node-action="${node.enabled ? 'remove' : 'enable'}" data-node-id="${esc(node.node_id)}">${node.enabled ? '停用' : '启用'}</button></div>`).join('') || '<div class="empty">尚未配置服务器</div>';
     $('#overview-nodes').innerHTML = entries.map(([id,n]) => {
       const avg = n.gpus?.length ? Math.round(n.gpus.reduce((sum,g)=>sum+(Number(g.utilization_percent)||0),0)/n.gpus.length) : null;
       const disk = n.disks?.find(d => d.path.startsWith('/home'));
@@ -75,6 +76,12 @@
       return `<tr><td><div class="primary-cell">${esc(job.name)}</div><div class="secondary-cell">${esc(job.job_id)}</div>${dependencyHint}${archiveStatus}</td><td>${esc(job.spec?.project || '—')}<div class="secondary-cell">${esc(job.spec?.git_revision || '未记录')}</div></td><td>${esc(job.assigned_node || '待分配')}</td><td>${esc(resources.gpu_count ?? 0)} GPU · ${esc(resources.cpu_count ?? '—')} CPU</td><td>${pill(job.state)}</td><td>${date(job.created_at)}</td><td><div class="row-actions"><button class="small-button" data-job="${esc(job.job_id)}" data-job-action="logs">日志</button>${job.state==='queued'||job.state==='running'?`<button class="small-button" data-job="${esc(job.job_id)}" data-job-action="cancel">取消</button>`:''}</div></td></tr>`;
     }).join('');
     $('#overview-jobs').innerHTML = state.jobs.slice(0,5).map(job => `<div class="compact-item"><div><div class="compact-name">${esc(job.name)}</div><div class="compact-meta">${esc(job.assigned_node || '待分配')} · ${date(job.created_at)}</div></div>${pill(job.state)}</div>`).join('') || '<div class="empty">暂无任务</div>';
+  }
+  function renderGateway() {
+    $('#gateway-api-origin').textContent = window.location.origin;
+    $('#gateway-history-list').innerHTML = state.jobs.slice(0, 10).map(job =>
+      `<button class="gateway-history-row" data-gateway-job="${esc(job.job_id)}"><span><strong>${esc(job.name)}</strong><small>${esc(job.job_id)} · ${date(job.created_at)}</small></span>${pill(job.state)}</button>`
+    ).join('') || '<div class="empty">暂无提交记录</div>';
   }
   function renderAssets() {
     const query = $('#asset-search').value.trim().toLowerCase();
@@ -109,10 +116,20 @@
   }
   function renderCleanupPlan() {
     const plan=state.cleanupPlan;
-    $('#apply-cleanup').classList.toggle('hidden',!plan||!plan.candidates?.length);
-    $('#cleanup-caption').textContent=plan?`${plan.candidates.length} 个候选 · ${bytes(plan.candidates.reduce((sum,item)=>sum+item.bytes,0))} · 计划 ${plan.plan_id}`:'尚未生成计划';
-    $('#cleanup-empty').classList.toggle('hidden',Boolean(plan?.candidates?.length));
-    $('#cleanup-table').innerHTML=(plan?.candidates||[]).map(item=>`<tr><td class="primary-cell">${esc(item.path)}</td><td>${bytes(item.bytes)}</td><td class="secondary-cell">${esc(item.sha256)}</td><td>${esc(item.canonical_asset_ids.join(', '))}</td></tr>`).join('');
+    const files=plan?.candidates||[],snapshots=plan?.source_snapshots||[];
+    const total=files.length+snapshots.length;
+    const deletedPaths=new Set((plan?.deleted||[]).map(item=>item.path));
+    const failures=new Map((plan?.last_failures||[]).map(item=>[item.path,item.error]));
+    const pending=total-[...deletedPaths].filter(path=>files.some(item=>item.path===path)||snapshots.some(item=>item.path===path)).length;
+    const reclaimed=files.reduce((sum,item)=>sum+item.bytes,0)+snapshots.reduce((sum,item)=>sum+(item.bytes||0),0);
+    const applicable=plan&&['preview','partially_applied'].includes(plan.status)&&pending>0;
+    $('#apply-cleanup').classList.toggle('hidden',!applicable);
+    $('#cleanup-caption').textContent=plan?`${total} 个候选（缓存 ${files.length}，失败任务快照 ${snapshots.length}） · 待处理 ${pending} · ${bytes(reclaimed)} · ${esc(plan.status)} · 计划 ${plan.plan_id}`:'尚未生成计划';
+    $('#cleanup-empty').classList.toggle('hidden',Boolean(total));
+    const disposition=item=>deletedPaths.has(item.path)?'已清理':failures.get(item.path)||'待清理';
+    const fileRows=files.map(item=>`<tr><td class="primary-cell">${esc(item.path)}</td><td>${bytes(item.bytes)}</td><td class="secondary-cell">SHA-256 ${esc(item.sha256)}</td><td>${esc(item.canonical_asset_ids.join(', '))}<div class="secondary-cell">${esc(disposition(item))}</div></td></tr>`);
+    const snapshotRows=snapshots.map(item=>`<tr><td class="primary-cell">${esc(item.path)}<div class="secondary-cell">任务 ${esc(item.job_id)} · 节点 ${esc(item.node_id)}</div></td><td>${bytes(item.bytes)}</td><td class="secondary-cell">Git ${esc(item.revision||'未知')}<div>结束于 ${date(item.finished_at)}</div></td><td>源码提交可重新读取<div class="secondary-cell">${esc(disposition(item))}</div></td></tr>`);
+    $('#cleanup-table').innerHTML=[...fileRows,...snapshotRows].join('');
   }
   let projectRequest = 0;
   let projectAssetPage = 0;
@@ -162,27 +179,61 @@
       if (request === projectRequest) status.textContent = '无法加载项目：' + error.message;
     }
   }
+  async function compareExperiments(ids) {
+    const status = $('#experiment-compare-status');
+    const results = $('#experiment-results');
+    status.textContent = '正在读取实验记录…';
+    results.replaceChildren();
+    const params = new URLSearchParams();
+    ids.forEach(id => params.append('experiment_ids', id));
+    try {
+      const comparison = await api('/api/experiments/compare?' + params.toString());
+      const columns = comparison.metric_columns || [];
+      const rows = (comparison.metric_table || []).map(row =>
+        `<tr><td>${esc(row.experiment_id)}</td>${columns.map(column => `<td>${esc(row[column] ?? '—')}</td>`).join('')}</tr>`
+      ).join('');
+      const metricPanel = `<section class="panel span-2"><div class="panel-heading"><h2>归档指标</h2></div><div class="table-wrap"><table><thead><tr><th>实验 ID</th>${columns.map(column => `<th>${esc(column)}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div>${columns.length ? '' : '<p class="muted">这些实验没有可读取的数值指标文件</p>'}</section>`;
+      const experimentPanels = comparison.experiments.map(experiment => {
+        const reproduction = experiment.configuration?.command
+          ? [experiment.configuration.command.join(' '), `# working_directory: ${experiment.configuration.working_directory || '未记录'}`].join('\n')
+          : '任务命令未记录';
+        const errors = (experiment.metric_read_errors || []).map(item => `<li>${esc(item.asset_id)}：${esc(item.error)}</li>`).join('');
+        return `<article class="panel"><div class="panel-heading"><div><h2>${esc(experiment.name)}</h2><p class="muted">${esc(experiment.experiment_id)}</p></div>${pill(experiment.state)}</div><div class="detail-meta"><div><span>项目</span><strong>${esc(experiment.project_id || '—')}</strong></div><div><span>Git 版本</span><strong>${esc(experiment.git_revision || '—')}</strong></div><div><span>Seed</span><strong>${esc(experiment.seed ?? '—')}</strong></div><div><span>数据版本</span><strong>${esc(experiment.dataset_version || '—')}</strong></div></div><h3>运行命令</h3><pre>${esc(reproduction)}</pre><details><summary>完整配置</summary><pre>${esc(JSON.stringify(experiment.configuration, null, 2))}</pre></details><p class="muted">关联资产 ${experiment.assets?.length || 0} 项</p>${errors ? `<details><summary>指标读取问题</summary><ul>${errors}</ul></details>` : ''}</article>`;
+      }).join('');
+      results.innerHTML = metricPanel + experimentPanels;
+      status.textContent = `已加载 ${comparison.experiments.length} 个实验`;
+    } catch (error) {
+      status.textContent = '对比失败：' + error.message;
+    }
+  }
   async function refreshAll() {
     if (state.page === 'projects') void loadProject(true);
     if (state.busy) return; state.busy = true;
     try {
-      const results=await Promise.allSettled([api('/api/cluster'),api('/api/jobs?limit=100'),api('/api/assets?limit=100')]);
+      const results=await Promise.allSettled([api('/api/cluster'),api('/api/jobs?limit=100'),api('/api/assets?limit=100'),api('/api/cluster/nodes')]);
       const errors=[];
       if(results[0].status==='fulfilled')state.nodes=results[0].value;else errors.push('服务器状态：'+results[0].reason.message);
       if(results[1].status==='fulfilled')state.jobs=results[1].value;else errors.push('任务列表：'+results[1].reason.message);
       if(results[2].status==='fulfilled')state.assets=results[2].value;else errors.push('资产列表：'+results[2].reason.message);
-      renderCluster();renderJobs();renderAssets();renderMetrics();renderStorage();
+      if(results[3].status==='fulfilled')state.configuredNodes=results[3].value;else errors.push('节点配置：'+results[3].reason.message);
+      renderCluster();renderJobs();renderAssets();renderMetrics();renderStorage();renderGateway();
       $('#last-updated').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
       if(errors.length)toast(errors.join(' · '),true);
     } catch (error) { toast(error.message,true); }
     finally { state.busy=false; }
   }
-  function showPage(page) { state.page=page;document.querySelectorAll('.page').forEach(el=>el.classList.toggle('hidden',el.id!==`page-${page}`));document.querySelectorAll('.nav-item').forEach(el=>el.classList.toggle('active',el.dataset.page===page));$('#page-crumb').textContent={overview:'总览',cluster:'计算节点',projects:'科研项目',jobs:'实验任务',assets:'研究资产',storage:'存储与清理'}[page];history.replaceState(null,'','#'+page);if(page==='projects')void loadProject(true); }
+  function showPage(page) { state.page=page;document.querySelectorAll('.page').forEach(el=>el.classList.toggle('hidden',el.id!==`page-${page}`));document.querySelectorAll('.nav-item').forEach(el=>el.classList.toggle('active',el.dataset.page===page));$('#page-crumb').textContent={overview:'总览',cluster:'计算节点',projects:'科研项目',jobs:'实验任务',experiments:'实验对比',gateway:'Codex Gateway',assets:'研究资产',storage:'存储与清理'}[page];history.replaceState(null,'','#'+page);if(page==='projects')void loadProject(true); }
   function openDetails(title,body,eyebrow='DETAILS') { $('#detail-title').textContent=title;$('#detail-eyebrow').textContent=eyebrow;$('#detail-body').textContent=typeof body==='string'?body:JSON.stringify(body,null,2);$('#detail-dialog').showModal(); }
   refreshAll();
   document.querySelectorAll('.nav-item').forEach(button=>button.addEventListener('click',()=>showPage(button.dataset.page)));
   document.querySelectorAll('[data-goto]').forEach(button=>button.addEventListener('click',()=>showPage(button.dataset.goto)));
   document.querySelectorAll('[data-action="new-job"]').forEach(button=>button.addEventListener('click',()=>$('#job-dialog').showModal()));
+  $('#experiment-compare-form').addEventListener('submit', event => {
+    event.preventDefault();
+    const ids = [...new Set($('#experiment-ids').value.split(',').map(value => value.trim()).filter(Boolean))];
+    if (ids.length < 2) { $('#experiment-compare-status').textContent = '请至少输入两个不同的 ID'; return; }
+    void compareExperiments(ids);
+  });
   $('#project-select').addEventListener('change', () => {
     projectAssetPage = 0;
     void loadProject();
@@ -202,16 +253,25 @@
     void loadProject();
   });
   $('#disconnect').addEventListener('click',refreshAll);$('#refresh').addEventListener('click',refreshAll);
+  $('#add-node-open').addEventListener('click',()=>{$('#node-form').reset();$('#node-form-error').textContent='';$('#node-dialog').showModal();});
+  $('#close-node-dialog').addEventListener('click',()=>$('#node-dialog').close());$('#cancel-node-dialog').addEventListener('click',()=>$('#node-dialog').close());
+  $('#cluster-configured-list').addEventListener('click',async event=>{const button=event.target.closest('[data-node-action]');if(!button)return;const id=button.dataset.nodeId;try{if(button.dataset.nodeAction==='remove')await api(`/api/cluster/nodes/${encodeURIComponent(id)}`,{method:'DELETE'},true);else await api(`/api/cluster/nodes/${encodeURIComponent(id)}/enable`,{method:'POST'},true);toast(button.dataset.nodeAction==='remove'?'服务器已停用':'服务器已启用');await refreshAll();}catch(error){toast(error.message,true);}});
+  $('#node-form').addEventListener('submit',async event=>{event.preventDefault();const form=new FormData(event.currentTarget);const lines=name=>String(form.get(name)||'').split(/\r?\n/).map(value=>value.trim()).filter(Boolean);const body={node_id:form.get('node_id').trim(),ssh_host:form.get('ssh_host').trim(),audit_paths:lines('audit_paths'),usage_paths:lines('usage_paths')};for(const key of ['worker_state_dir','worker_asset_cache','worker_fetch_launcher','weft_host']){const value=String(form.get(key)||'').trim();if(value)body[key]=value;}try{await api('/api/cluster/nodes',{method:'POST',body:JSON.stringify(body)},true);$('#node-dialog').close();toast('服务器配置已保存');await refreshAll();}catch(error){$('#node-form-error').textContent=error.message;}});
   $('#job-filters').addEventListener('click',event=>{const button=event.target.closest('[data-state]');if(!button)return;state.jobState=button.dataset.state;$('#job-filters').querySelectorAll('button').forEach(item=>item.classList.toggle('selected',item===button));renderJobs();});
+  $('#gateway-history-list').addEventListener('click', event => {
+    const button = event.target.closest('[data-gateway-job]');
+    const job = state.jobs.find(item => item.job_id === button?.dataset.gatewayJob);
+    if (job) openDetails('任务提交记录', job, 'TASK SUBMISSION');
+  });
   $('#jobs-table').addEventListener('click',async event=>{const button=event.target.closest('[data-job-action]');if(!button)return;try{if(button.dataset.jobAction==='logs'){const result=await api(`/api/jobs/${encodeURIComponent(button.dataset.job)}/logs`);openDetails('任务日志',result.content,'JOB LOG');}else{await api(`/api/jobs/${encodeURIComponent(button.dataset.job)}/cancel`,{method:'POST'},true);toast('已发送取消请求');await refreshAll();}}catch(error){toast(error.message,true);}});
   $('#assets-table').addEventListener('click',async event=>{const button=event.target.closest('[data-asset]');if(!button)return;try{const pinned=button.dataset.pinned!=='true';await api(`/api/assets/${encodeURIComponent(button.dataset.asset)}/pin?pinned=${pinned}`,{method:'POST'},true);await refreshAll();toast(pinned?'资产已固定':'已取消固定');}catch(error){toast(error.message,true);}});
   $('#asset-search').addEventListener('input',renderAssets);$('#asset-type').addEventListener('change',renderAssets);$('#pinned-only').addEventListener('change',renderAssets);
   $('#run-next').addEventListener('click',async()=>{try{const result=await api('/api/jobs/run-next',{method:'POST'},true);toast(result.status==='no_feasible_job'?'没有可运行的任务':`任务已在节点 ${result.assigned_node} 启动`);await refreshAll();}catch(error){toast(error.message,true);}});
-  $('#preview-cleanup').addEventListener('click',async()=>{try{state.cleanupPlan=await api('/api/storage/cleanup/preview',{method:'POST'},true);renderCleanupPlan();toast(`已生成计划，${state.cleanupPlan.candidates.length} 个候选文件`);}catch(error){toast(error.message,true);}});
+  $('#preview-cleanup').addEventListener('click',async()=>{try{state.cleanupPlan=await api('/api/storage/cleanup/preview',{method:'POST'},true);renderCleanupPlan();toast(`已生成计划，共 ${state.cleanupPlan.candidates.length+(state.cleanupPlan.source_snapshots||[]).length} 个候选`);}catch(error){toast(error.message,true);}});
   $('#apply-cleanup').addEventListener('click',async()=>{const plan=state.cleanupPlan;if(!plan)return;const confirmation=prompt(`此操作仅影响当前精确计划。输入 DELETE ${plan.plan_id} 确认`);if(confirmation===null)return;try{state.cleanupPlan=await api('/api/storage/cleanup/apply',{method:'POST',body:JSON.stringify({plan_id:plan.plan_id,confirmation})},true);renderCleanupPlan();toast(`清理状态：${state.cleanupPlan.status}`);await refreshAll();}catch(error){toast(error.message,true);}});
   $('#job-form').addEventListener('submit',async event=>{event.preventDefault();const form=new FormData(event.currentTarget);let command;try{command=JSON.parse(form.get('command'));if(!Array.isArray(command)||!command.every(x=>typeof x==='string'))throw new Error('命令必须是字符串数组');}catch(error){$('#form-error').textContent=error.message;return;}const resources={gpu_count:Number(form.get('gpu_count')),cpu_count:Number(form.get('cpu_count')),ram_mib:Number(form.get('ram_mib'))};if(form.get('gpu_type'))resources.gpu_type=form.get('gpu_type');const dependencies=String(form.get('depends_on')||'').split(',').map(value=>value.trim()).filter(Boolean);const body={name:form.get('name'),working_directory:form.get('working_directory'),command,resources,project:form.get('project')||null,depends_on:dependencies};const rawParameters=String(form.get('parameters')||'').trim();let endpoint='/api/jobs';if(rawParameters){try{body.parameters=JSON.parse(rawParameters);if(!body.parameters||Array.isArray(body.parameters)||typeof body.parameters!=='object')throw new Error('参数扫描必须是 JSON 对象');endpoint='/api/jobs/sweep';}catch(error){$('#form-error').textContent=error.message;return;}}try{const result=await api(endpoint,{method:'POST',body:JSON.stringify(body)},true);$('#job-dialog').close();event.currentTarget.reset();toast(result.job_count?`已提交 ${result.job_count} 组参数任务`:'任务已加入队列');showPage('jobs');await refreshAll();}catch(error){$('#form-error').textContent=error.message;}});
   $('#close-detail').addEventListener('click',()=>$('#detail-dialog').close());
-  window.addEventListener('hashchange',()=>{const page=location.hash.slice(1);if(['overview','cluster','projects','jobs','assets','storage'].includes(page))showPage(page);});
-  if(location.hash) {const page=location.hash.slice(1);if(['overview','cluster','projects','jobs','assets','storage'].includes(page))showPage(page);}
+  window.addEventListener('hashchange',()=>{const page=location.hash.slice(1);if(['overview','cluster','projects','jobs','experiments','gateway','assets','storage'].includes(page))showPage(page);});
+  if(location.hash) {const page=location.hash.slice(1);if(['overview','cluster','projects','jobs','experiments','gateway','assets','storage'].includes(page))showPage(page);}
   setInterval(()=>{if(!$('#app').classList.contains('hidden'))refreshAll();},15000);
 })();

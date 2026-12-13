@@ -1,8 +1,9 @@
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from multiserver.jobs import JobQueue
-from multiserver.cli import scheduler_loop
+from multiserver.cli import run_next_job, scheduler_loop
 
 
 class JobQueueTests(unittest.TestCase):
@@ -56,6 +57,37 @@ class JobQueueTests(unittest.TestCase):
         retry = self.queue.retry(job["job_id"])
         self.assertEqual(retry["parent_job_id"], job["job_id"])
         self.assertEqual(retry["state"], "queued")
+
+    @patch("multiserver.cli.call_endpoint")
+    @patch("multiserver.cli.cluster_status")
+    def test_scheduler_passes_git_revision_to_worker_launch(self, read_cluster, call_worker):
+        revision = "b" * 40
+        self.queue.submit({
+            "name": "pinned-job", "command": ["python", "train.py"],
+            "working_directory": "/tmp/project", "git_revision": revision,
+        })
+        read_cluster.return_value = {"node-a": {
+            "status": "online", "cpu_count": 8,
+            "memory": {"MemAvailable": 8 * 1024 ** 3},
+            "disks": [{"available_bytes": 20 * 1024 ** 3}],
+            "gpus": [], "gpu_processes": [],
+        }}
+        call_worker.return_value = {
+            "worker_pid": 321, "state_path": "/tmp/job.json", "log_path": "/tmp/job.log",
+        }
+        config = {"nodes": {"node-a": {"ssh_host": "node-a"}}}
+
+        started = run_next_job(config, self.queue)
+
+        self.assertEqual(started["state"], "running")
+        self.assertEqual(call_worker.call_args.kwargs["git_revision"], revision)
+
+    def test_git_revision_must_be_a_full_commit_id(self):
+        with self.assertRaisesRegex(ValueError, "full Git commit ID"):
+            self.queue.submit({"name": "bad-source", "git_revision": "abc123"})
+        revision = "a" * 40
+        job = self.queue.submit({"name": "pinned-source", "git_revision": revision})
+        self.assertEqual(job["spec"]["git_revision"], revision)
 
     def test_rejects_invalid_resource_request(self):
         with self.assertRaisesRegex(ValueError, "non-negative integer"):

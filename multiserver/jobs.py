@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 import sqlite3
 import time
 import uuid
@@ -36,6 +37,10 @@ class JobQueue:
                 ("artifact_run_id", "TEXT"), ("artifact_error", "TEXT"),
                 ("execution_backend", "TEXT NOT NULL DEFAULT 'ssh'"),
                 ("backend_job_id", "TEXT"), ("backend_source_pin", "TEXT"),
+                ("execution_working_directory", "TEXT"),
+                ("source_snapshot_path", "TEXT"),
+                ("source_snapshot_status", "TEXT NOT NULL DEFAULT 'not_requested'"),
+                ("source_snapshot_error", "TEXT"),
             ):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
@@ -220,13 +225,17 @@ class JobQueue:
         return self.submit(original["spec"], parent_job_id=job_id)
 
     def start(self, job_id, node_id, worker_pid, state_path, log_path,
-              execution_backend="ssh", backend_job_id=None, backend_source_pin=None):
+              execution_backend="ssh", backend_job_id=None, backend_source_pin=None,
+              execution_working_directory=None, source_snapshot_path=None):
         now = time.time()
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
-                "UPDATE jobs SET state='running',assigned_node=?,worker_pid=?,remote_state_path=?,log_path=?,execution_backend=?,backend_job_id=?,backend_source_pin=?,updated_at=? WHERE job_id=? AND state='queued' AND assigned_node=?",
-                (node_id, worker_pid, state_path, log_path, execution_backend, backend_job_id, backend_source_pin, now, job_id, node_id),
+                "UPDATE jobs SET state='running',assigned_node=?,worker_pid=?,remote_state_path=?,log_path=?,execution_backend=?,backend_job_id=?,backend_source_pin=?,execution_working_directory=?,source_snapshot_path=?,source_snapshot_status=?,source_snapshot_error=NULL,updated_at=? WHERE job_id=? AND state='queued' AND assigned_node=?",
+                (node_id, worker_pid, state_path, log_path, execution_backend, backend_job_id, backend_source_pin,
+                 execution_working_directory, source_snapshot_path,
+                 "ready" if source_snapshot_path else "not_requested",
+                 now, job_id, node_id),
             )
             row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             if cursor.rowcount == 1:
@@ -237,6 +246,19 @@ class JobQueue:
             raise ValueError(f"Unknown job ID: {job_id}")
         if cursor.rowcount != 1:
             raise ValueError(f"Job is not queued on node {node_id}")
+        return self._record(row)
+
+    def set_source_snapshot_status(self, job_id, status, error=None):
+        if status not in ("ready", "cleaned", "cleanup_failed"):
+            raise ValueError("Invalid source snapshot state: " + status)
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE jobs SET source_snapshot_status=?,source_snapshot_error=?,updated_at=? WHERE job_id=?",
+                (status, error, time.time(), job_id),
+            )
+            row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"Unknown job ID: {job_id}")
         return self._record(row)
 
     def finish(self, job_id, state, error=None):
@@ -381,6 +403,12 @@ def _validate_spec(spec):
     name = spec.get("name")
     if not isinstance(name, str) or not name.strip():
         raise ValueError("Experiment specification requires a non-empty name")
+    git_revision = spec.get("git_revision")
+    if git_revision is not None and (
+        not isinstance(git_revision, str)
+        or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", git_revision)
+    ):
+        raise ValueError("git_revision must be a full Git commit ID")
     resources = spec.get("resources", {})
     if not isinstance(resources, dict):
         raise ValueError("resources must be an object")
