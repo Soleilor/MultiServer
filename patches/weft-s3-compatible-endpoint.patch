@@ -1,0 +1,506 @@
+diff --git a/cmd/edge.go b/cmd/edge.go
+index 55d9f162..3b12c356 100644
+--- a/cmd/edge.go
++++ b/cmd/edge.go
+@@ -131,6 +131,8 @@ func edgeStoreTransport(purpose string, cfg config.R2Config, override string) (e
+ 		AccessKeyID:     cfg.AccessKeyID,
+ 		SecretAccessKey: cfg.SecretAccessKey,
+ 		Bucket:          cfg.Bucket,
++		Endpoint:        cfg.Endpoint,
++		Region:          cfg.Region,
+ 	})
+ 	if err != nil {
+ 		return nil, fmt.Errorf("build %s R2 client: %w", purpose, err)
+diff --git a/cmd/r2.go b/cmd/r2.go
+index eb6b3d66..f4a9e654 100644
+--- a/cmd/r2.go
++++ b/cmd/r2.go
+@@ -81,15 +81,26 @@ func r2ConfigFromEnv() (r2.Config, bool, error) {
+ 		dataloc.RemoteR2AccessKeyIDEnv:     os.Getenv(dataloc.RemoteR2AccessKeyIDEnv),
+ 		dataloc.RemoteR2SecretAccessKeyEnv: os.Getenv(dataloc.RemoteR2SecretAccessKeyEnv),
+ 		dataloc.RemoteR2BucketEnv:          os.Getenv(dataloc.RemoteR2BucketEnv),
++		dataloc.RemoteR2EndpointEnv:        os.Getenv(dataloc.RemoteR2EndpointEnv),
++		dataloc.RemoteR2RegionEnv:          os.Getenv(dataloc.RemoteR2RegionEnv),
+ 	}
+ 	anySet := false
+ 	var missing []string
+-	for name, value := range values {
++	for _, name := range []string{dataloc.RemoteR2AccountIDEnv, dataloc.RemoteR2AccessKeyIDEnv,
++		dataloc.RemoteR2SecretAccessKeyEnv, dataloc.RemoteR2BucketEnv} {
++		value := values[name]
+ 		if strings.TrimSpace(value) != "" {
+ 			anySet = true
+ 			continue
+ 		}
+-		missing = append(missing, name)
++		if name != dataloc.RemoteR2AccountIDEnv {
++			missing = append(missing, name)
++		}
++	}
++	if strings.TrimSpace(values[dataloc.RemoteR2EndpointEnv]) != "" {
++		anySet = true
++	} else if strings.TrimSpace(values[dataloc.RemoteR2AccountIDEnv]) == "" {
++		missing = append(missing, dataloc.RemoteR2AccountIDEnv+" or "+dataloc.RemoteR2EndpointEnv)
+ 	}
+ 	if !anySet {
+ 		return r2.Config{}, false, nil
+@@ -102,6 +113,8 @@ func r2ConfigFromEnv() (r2.Config, bool, error) {
+ 		AccessKeyID:     values[dataloc.RemoteR2AccessKeyIDEnv],
+ 		SecretAccessKey: values[dataloc.RemoteR2SecretAccessKeyEnv],
+ 		Bucket:          values[dataloc.RemoteR2BucketEnv],
++		Endpoint:        values[dataloc.RemoteR2EndpointEnv],
++		Region:          values[dataloc.RemoteR2RegionEnv],
+ 	}, true, nil
+ }
+ 
+diff --git a/internal/agentdeploy/rclone.go b/internal/agentdeploy/rclone.go
+index 698588c6..3b26f754 100644
+--- a/internal/agentdeploy/rclone.go
++++ b/internal/agentdeploy/rclone.go
+@@ -11,29 +11,94 @@ import (
+ const rcloneConfigPath = "~/.config/rclone/rclone.conf"
+ 
+ // EnsureRcloneConfig ensures the remote host has an rclone config with the [r2] section.
+-// If the config already has [r2], this is a no-op. Otherwise it creates/appends the section.
+ func EnsureRcloneConfig(host string, r2Cfg cloud.R2Config) error {
+-	// Check if [r2] section already exists
+-	checkCmd := fmt.Sprintf("grep -q '^\\[r2\\]' %s 2>/dev/null && echo YES || echo NO", rcloneConfigPath)
+-	stdout, _, err := ssh.Run(host, checkCmd)
++	readCmd := fmt.Sprintf("cat %s 2>/dev/null || true", rcloneConfigPath)
++	existing, _, err := ssh.Run(host, readCmd)
+ 	if err != nil {
+-		return fmt.Errorf("check rclone config on %s: %w", host, err)
++		return fmt.Errorf("read rclone config on %s: %w", host, err)
+ 	}
+-
+-	if strings.TrimSpace(stdout) == "YES" {
++	if strings.TrimSpace(r2Cfg.Endpoint) == "" && hasRcloneSection(existing, "r2") {
+ 		return nil
+ 	}
+ 
+-	// Generate and write config. Use stdin instead of a heredoc so this works
+-	// through the SSH session pool and for secrets with shell-sensitive bytes.
+-	configContent := cloud.GenerateRcloneConfig(r2Cfg)
+-	writeCmd := fmt.Sprintf("mkdir -p ~/.config/rclone && cat >> %s", rcloneConfigPath)
+-	if _, stderr, err := ssh.RunWithStdin(host, writeCmd, configContent); err != nil {
++	updated := mergeRcloneSection(existing, cloud.GenerateRcloneConfig(r2Cfg), "r2")
++	if updated == existing {
++		return nil
++	}
++	writeCmd := fmt.Sprintf("mkdir -p ~/.config/rclone && temp=$(mktemp ~/.config/rclone/rclone.conf.XXXXXX) && cat > \"$temp\" && chmod 600 \"$temp\" && mv \"$temp\" %s", rcloneConfigPath)
++	if _, stderr, err := ssh.RunWithStdin(host, writeCmd, updated); err != nil {
+ 		if s := strings.TrimSpace(stderr); s != "" {
+ 			return fmt.Errorf("write rclone config on %s: %s", host, s)
+ 		}
+ 		return fmt.Errorf("write rclone config on %s: %w", host, err)
+ 	}
+-
+ 	return nil
+ }
++
++func hasRcloneSection(contents, name string) bool {
++	wanted := "[" + strings.ToLower(name) + "]"
++	for _, line := range strings.Split(contents, "\n") {
++		if strings.ToLower(strings.TrimSpace(line)) == wanted {
++			return true
++		}
++	}
++	return false
++}
++
++func mergeRcloneSection(existing, generated, name string) string {
++	generatedLines := strings.Split(strings.TrimSpace(generated), "\n")
++	managed := make([]string, 0, len(generatedLines)-1)
++	managedKeys := make(map[string]struct{}, len(generatedLines)-1)
++	for _, line := range generatedLines[1:] {
++		key, _, ok := strings.Cut(line, "=")
++		if !ok {
++			continue
++		}
++		managed = append(managed, line)
++		managedKeys[strings.ToLower(strings.TrimSpace(key))] = struct{}{}
++	}
++
++	lines := strings.Split(existing, "\n")
++	sectionHeader := "[" + strings.ToLower(name) + "]"
++	inSection := false
++	sectionFound := false
++	inserted := false
++	output := make([]string, 0, len(lines)+len(managed))
++	for _, line := range lines {
++		trimmed := strings.TrimSpace(line)
++		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
++			if inSection && !inserted {
++				output = append(output, managed...)
++				inserted = true
++			}
++			inSection = strings.ToLower(trimmed) == sectionHeader
++			sectionFound = sectionFound || inSection
++			output = append(output, line)
++			if inSection {
++				output = append(output, managed...)
++				inserted = true
++			}
++			continue
++		}
++		if inSection {
++			key, _, ok := strings.Cut(trimmed, "=")
++			if ok {
++				if _, replace := managedKeys[strings.ToLower(strings.TrimSpace(key))]; replace {
++					continue
++				}
++			}
++		}
++		output = append(output, line)
++	}
++	if inSection && !inserted {
++		output = append(output, managed...)
++		inserted = true
++	}
++	if !sectionFound {
++		if len(output) > 0 && output[len(output)-1] != "" {
++			output = append(output, "")
++		}
++		output = append(output, generatedLines...)
++	}
++	return strings.TrimRight(strings.Join(output, "\n"), "\n") + "\n"
++}
+diff --git a/internal/campaign/instance_check.go b/internal/campaign/instance_check.go
+index 82b10386..a1cc5f4c 100644
+--- a/internal/campaign/instance_check.go
++++ b/internal/campaign/instance_check.go
+@@ -33,6 +33,8 @@ var signalLivePhaseJobKill = func(jobID, launchID int64) {
+ 		AccessKeyID:     r2Cfg.AccessKeyID,
+ 		SecretAccessKey: r2Cfg.SecretAccessKey,
+ 		Bucket:          r2Cfg.Bucket,
++		Endpoint:        r2Cfg.Endpoint,
++		Region:          r2Cfg.Region,
+ 	})
+ 	if err != nil || r2Client == nil {
+ 		slog.Warn("cannot signal live-phase job stop without R2", "component", "reconcile", "job_id", jobID, "instance", launchID, "error", err)
+diff --git a/internal/campaign/lifecycle.go b/internal/campaign/lifecycle.go
+index e898f9c6..d6483e8c 100644
+--- a/internal/campaign/lifecycle.go
++++ b/internal/campaign/lifecycle.go
+@@ -319,6 +319,8 @@ func StartR2AssetStagingWithReporter(r2Cfg cloud.R2Config, groups []InstanceGrou
+ 		AccessKeyID:     r2Cfg.AccessKeyID,
+ 		SecretAccessKey: r2Cfg.SecretAccessKey,
+ 		Bucket:          r2Cfg.Bucket,
++		Endpoint:        r2Cfg.Endpoint,
++		Region:          r2Cfg.Region,
+ 	})
+ 	if err != nil {
+ 		return nil, fmt.Errorf("create R2 client: %w", err)
+diff --git a/internal/campaign/relaunch.go b/internal/campaign/relaunch.go
+index e6d68a3f..5feab2b8 100644
+--- a/internal/campaign/relaunch.go
++++ b/internal/campaign/relaunch.go
+@@ -395,6 +395,10 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
+ 			AccessKeyID:     cfg.R2Cfg.AccessKeyID,
+ 			SecretAccessKey: cfg.R2Cfg.SecretAccessKey,
+ 			Bucket:          cfg.R2Cfg.Bucket,
++		Endpoint:        cfg.R2Cfg.Endpoint,
++		Region:          cfg.R2Cfg.Region,
++			Endpoint:        cfg.R2Cfg.Endpoint,
++			Region:          cfg.R2Cfg.Region,
+ 		})
+ 		if err != nil {
+ 			slog.Warn("failed to build R2 client for disk estimation", "component", "relaunch", "error", err)
+@@ -2204,6 +2208,8 @@ func tryPlaceOntoExistingInstances(cfg RelaunchConfig, jobs []*db.Job, maxAttemp
+ 		AccessKeyID:     cfg.R2Cfg.AccessKeyID,
+ 		SecretAccessKey: cfg.R2Cfg.SecretAccessKey,
+ 		Bucket:          cfg.R2Cfg.Bucket,
++		Endpoint:        cfg.R2Cfg.Endpoint,
++		Region:          cfg.R2Cfg.Region,
+ 	})
+ 	if err != nil {
+ 		slog.Debug("reuse pass: r2 client unavailable", "component", "relaunch", "error", err)
+diff --git a/internal/cloud/r2.go b/internal/cloud/r2.go
+index 89aa0c18..da1629ca 100644
+--- a/internal/cloud/r2.go
++++ b/internal/cloud/r2.go
+@@ -1,14 +1,31 @@
+ package cloud
+ 
+-import "fmt"
++import (
++	"fmt"
++	"strings"
++)
+ 
+-// GenerateRcloneConfig produces an rclone config file for R2 access.
++// GenerateRcloneConfig produces an rclone config file for R2 or a compatible S3 store.
+ func GenerateRcloneConfig(cfg R2Config) string {
++	endpoint := strings.TrimSpace(cfg.Endpoint)
++	provider := "Other"
++	region := strings.TrimSpace(cfg.Region)
++	if region == "" {
++		region = "us-east-1"
++		if endpoint == "" {
++			region = "auto"
++		}
++	}
++	if endpoint == "" {
++		endpoint = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", cfg.AccountID)
++		provider = "Cloudflare"
++	}
+ 	return fmt.Sprintf(`[r2]
+ type = s3
+-provider = Cloudflare
++provider = %s
+ access_key_id = %s
+ secret_access_key = %s
+-endpoint = https://%s.r2.cloudflarestorage.com
+-`, cfg.AccessKeyID, cfg.SecretAccessKey, cfg.AccountID)
++endpoint = %s
++region = %s
++`, provider, cfg.AccessKeyID, cfg.SecretAccessKey, endpoint, region)
+ }
+diff --git a/internal/cloud/types.go b/internal/cloud/types.go
+index 3d8ef6b7..7c833d81 100644
+--- a/internal/cloud/types.go
++++ b/internal/cloud/types.go
+@@ -217,6 +217,8 @@ type R2Config struct {
+ 	AccessKeyID     string
+ 	SecretAccessKey string
+ 	Bucket          string
++	Endpoint        string
++	Region          string
+ }
+ 
+ // ProgressFunc is called at each lifecycle phase to report status.
+diff --git a/internal/config/config.go b/internal/config/config.go
+index 84b4a8e4..75c9d385 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -749,6 +749,10 @@ type R2Config struct {
+ 	SecretAccessKey string `yaml:"secret_access_key" toml:"secret_access_key"`
+ 	// Bucket is the R2 bucket name for storing results
+ 	Bucket string `yaml:"bucket" toml:"bucket"`
++	// Endpoint overrides the Cloudflare endpoint for an S3-compatible store.
++	Endpoint string `yaml:"endpoint" toml:"endpoint"`
++	// Region overrides the signing region for S3-compatible stores.
++	Region string `yaml:"region" toml:"region"`
+ }
+ 
+ // ToCloudR2Config converts to the cloud package R2Config type.
+@@ -758,6 +762,8 @@ func (r R2Config) ToCloudR2Config() cloud.R2Config {
+ 		AccessKeyID:     r.AccessKeyID,
+ 		SecretAccessKey: r.SecretAccessKey,
+ 		Bucket:          r.Bucket,
++		Endpoint:        r.Endpoint,
++		Region:          r.Region,
+ 	}
+ }
+ 
+diff --git a/internal/dataloc/r2put.go b/internal/dataloc/r2put.go
+index ede52cd5..725a75e7 100644
+--- a/internal/dataloc/r2put.go
++++ b/internal/dataloc/r2put.go
+@@ -21,6 +21,8 @@ type RemoteR2Credentials struct {
+ 	AccessKeyID     string `json:"access_key_id"`
+ 	SecretAccessKey string `json:"secret_access_key"`
+ 	Bucket          string `json:"bucket"`
++	Endpoint        string `json:"endpoint,omitempty"`
++	Region          string `json:"region,omitempty"`
+ }
+ 
+ // hostStdinCommandRunner runs a remote command with data piped to its stdin.
+@@ -34,6 +36,8 @@ const (
+ 	RemoteR2AccessKeyIDEnv     = "WEFT_R2_ACCESS_KEY_ID"
+ 	RemoteR2SecretAccessKeyEnv = "WEFT_R2_SECRET_ACCESS_KEY"
+ 	RemoteR2BucketEnv          = "WEFT_R2_BUCKET"
++	RemoteR2EndpointEnv        = "WEFT_R2_ENDPOINT"
++	RemoteR2RegionEnv          = "WEFT_R2_REGION"
+ )
+ 
+ // remoteWeftBinary is the binary name invoked over SSH on a holder host. On-prem
+@@ -87,7 +91,7 @@ func R2PutFromHost(_ context.Context, host string, req R2PutFromHostRequest) err
+ 	if strings.TrimSpace(req.Key) == "" {
+ 		return fmt.Errorf("R2 key is required")
+ 	}
+-	if req.R2.Bucket == "" || req.R2.AccountID == "" || req.R2.AccessKeyID == "" || req.R2.SecretAccessKey == "" {
++	if req.R2.Bucket == "" || (req.R2.AccountID == "" && req.R2.Endpoint == "") || req.R2.AccessKeyID == "" || req.R2.SecretAccessKey == "" {
+ 		return fmt.Errorf("R2 credentials are incomplete")
+ 	}
+ 	contentType := req.ContentType
+@@ -99,6 +103,8 @@ func R2PutFromHost(_ context.Context, host string, req R2PutFromHostRequest) err
+ 		AccessKeyID:     req.R2.AccessKeyID,
+ 		SecretAccessKey: req.R2.SecretAccessKey,
+ 		Bucket:          req.R2.Bucket,
++		Endpoint:        req.R2.Endpoint,
++		Region:          req.R2.Region,
+ 	})
+ 	if err != nil {
+ 		return fmt.Errorf("encode R2 credentials: %w", err)
+diff --git a/internal/dataloc/r2upload.go b/internal/dataloc/r2upload.go
+index 1db5d02d..34b90632 100644
+--- a/internal/dataloc/r2upload.go
++++ b/internal/dataloc/r2upload.go
+@@ -44,7 +44,7 @@ func PutContentToR2(ctx context.Context, client *r2.Client, path string, content
+ // R2ClientFromCredentials builds an R2 client from a credentials blob (e.g. one
+ // piped to `weft-agent r2 put-content --creds-stdin`).
+ func R2ClientFromCredentials(creds RemoteR2Credentials) (*r2.Client, error) {
+-	if creds.AccountID == "" || creds.AccessKeyID == "" || creds.SecretAccessKey == "" || creds.Bucket == "" {
++	if (creds.AccountID == "" && creds.Endpoint == "") || creds.AccessKeyID == "" || creds.SecretAccessKey == "" || creds.Bucket == "" {
+ 		return nil, fmt.Errorf("incomplete R2 credentials")
+ 	}
+ 	return r2.New(r2.Config{
+@@ -52,5 +52,7 @@ func R2ClientFromCredentials(creds RemoteR2Credentials) (*r2.Client, error) {
+ 		AccessKeyID:     creds.AccessKeyID,
+ 		SecretAccessKey: creds.SecretAccessKey,
+ 		Bucket:          creds.Bucket,
++		Endpoint:        creds.Endpoint,
++		Region:          creds.Region,
+ 	})
+ }
+diff --git a/internal/ops/host_sync.go b/internal/ops/host_sync.go
+index e78d3bc5..452ff320 100644
+--- a/internal/ops/host_sync.go
++++ b/internal/ops/host_sync.go
+@@ -1598,6 +1598,8 @@ func defaultR2Client() (*r2.Client, error) {
+ 		AccessKeyID:     cfg.Vastai.R2.AccessKeyID,
+ 		SecretAccessKey: cfg.Vastai.R2.SecretAccessKey,
+ 		Bucket:          cfg.Vastai.R2.Bucket,
++		Endpoint:        cfg.Vastai.R2.Endpoint,
++		Region:          cfg.Vastai.R2.Region,
+ 	})
+ }
+ 
+diff --git a/internal/ops/r2_fallback.go b/internal/ops/r2_fallback.go
+index 01690a4a..525dd5b7 100644
+--- a/internal/ops/r2_fallback.go
++++ b/internal/ops/r2_fallback.go
+@@ -104,6 +104,8 @@ func newInventoryR2Client() (*r2.Client, error) {
+ 		AccessKeyID:     r2Cfg.AccessKeyID,
+ 		SecretAccessKey: r2Cfg.SecretAccessKey,
+ 		Bucket:          r2Cfg.Bucket,
++		Endpoint:        r2Cfg.Endpoint,
++		Region:          r2Cfg.Region,
+ 	})
+ 	if err != nil {
+ 		return nil, fmt.Errorf("create R2 client: %w", err)
+diff --git a/internal/orchestration/move.go b/internal/orchestration/move.go
+index 3e9d9bfb..3f1a4235 100644
+--- a/internal/orchestration/move.go
++++ b/internal/orchestration/move.go
+@@ -1509,6 +1509,8 @@ func BuildR2Client(cfg *config.Config) (*r2.Client, error) {
+ 		AccessKeyID:     r2Cfg.AccessKeyID,
+ 		SecretAccessKey: r2Cfg.SecretAccessKey,
+ 		Bucket:          r2Cfg.Bucket,
++		Endpoint:        r2Cfg.Endpoint,
++		Region:          r2Cfg.Region,
+ 	})
+ }
+ 
+diff --git a/internal/r2/client.go b/internal/r2/client.go
+index 290b6401..8495c2b9 100644
+--- a/internal/r2/client.go
++++ b/internal/r2/client.go
+@@ -9,6 +9,7 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net/http"
++	"net/url"
+ 	"os"
+ 	"path"
+ 	"path/filepath"
+@@ -135,17 +136,34 @@ type Config struct {
+ 	AccessKeyID     string
+ 	SecretAccessKey string
+ 	Bucket          string
++	Endpoint        string
++	Region          string
+ }
+ 
+ // New creates a new R2 client.
+ func New(cfg Config) (*Client, error) {
+-	endpoint := fmt.Sprintf("https://%s.r2.cloudflarestorage.com", cfg.AccountID)
++	customEndpoint := strings.TrimSpace(cfg.Endpoint) != ""
++	endpoint := strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/")
++	if endpoint == "" {
++		endpoint = fmt.Sprintf("https://%s.r2.cloudflarestorage.com", cfg.AccountID)
++	}
++	parsedEndpoint, err := url.Parse(endpoint)
++	if err != nil || (parsedEndpoint.Scheme != "https" && parsedEndpoint.Scheme != "http") || parsedEndpoint.Host == "" || parsedEndpoint.User != nil || parsedEndpoint.RawQuery != "" || parsedEndpoint.Fragment != "" {
++		return nil, fmt.Errorf("invalid S3-compatible endpoint %q", endpoint)
++	}
+ 
++	region := strings.TrimSpace(cfg.Region)
++	if region == "" {
++		region = "auto"
++		if customEndpoint {
++			region = "us-east-1"
++		}
++	}
+ 	awsCfg, err := config.LoadDefaultConfig(context.Background(),
+ 		config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider(
+ 			cfg.AccessKeyID, cfg.SecretAccessKey, "",
+ 		)),
+-		config.WithRegion("auto"),
++		config.WithRegion(region),
+ 	)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("load aws config: %w", err)
+@@ -153,6 +171,9 @@ func New(cfg Config) (*Client, error) {
+ 
+ 	s3Client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+ 		o.BaseEndpoint = aws.String(endpoint)
++		if customEndpoint {
++			o.UsePathStyle = true
++		}
+ 	})
+ 
+ 	return &Client{s3: s3Client, bucket: cfg.Bucket, endpoint: endpoint}, nil
+diff --git a/internal/syncorch/cloud_results.go b/internal/syncorch/cloud_results.go
+index 0747c0d0..7ae19a7e 100644
+--- a/internal/syncorch/cloud_results.go
++++ b/internal/syncorch/cloud_results.go
+@@ -1043,6 +1043,8 @@ func R2Config(cfg *config.Config) r2.Config {
+ 		AccessKeyID:     cfg.Vastai.R2.AccessKeyID,
+ 		SecretAccessKey: cfg.Vastai.R2.SecretAccessKey,
+ 		Bucket:          cfg.Vastai.R2.Bucket,
++		Endpoint:        cfg.Vastai.R2.Endpoint,
++		Region:          cfg.Vastai.R2.Region,
+ 	}
+ }
+ 
+diff --git a/internal/syncorch/cloud_sync.go b/internal/syncorch/cloud_sync.go
+index 8f70204f..4057fc0a 100644
+--- a/internal/syncorch/cloud_sync.go
++++ b/internal/syncorch/cloud_sync.go
+@@ -108,6 +108,8 @@ func syncCloud(ctx context.Context, cfg *config.Config, database *sql.DB, opts C
+ 			AccessKeyID:     cfg.Vastai.R2.AccessKeyID,
+ 			SecretAccessKey: cfg.Vastai.R2.SecretAccessKey,
+ 			Bucket:          cfg.Vastai.R2.Bucket,
++			Endpoint:        cfg.Vastai.R2.Endpoint,
++			Region:          cfg.Vastai.R2.Region,
+ 		})
+ 		if err == nil {
+ 			r2Client = c
+diff --git a/internal/ui/dashboard/cloud_menu.go b/internal/ui/dashboard/cloud_menu.go
+index 8a775531..ec492529 100644
+--- a/internal/ui/dashboard/cloud_menu.go
++++ b/internal/ui/dashboard/cloud_menu.go
+@@ -310,6 +310,8 @@ func (m *Model) launchCloudJob(job *db.Job, offering placement.CloudOffering) te
+ 			AccessKeyID:     cloudR2.AccessKeyID,
+ 			SecretAccessKey: cloudR2.SecretAccessKey,
+ 			Bucket:          cloudR2.Bucket,
++			Endpoint:        cloudR2.Endpoint,
++			Region:          cloudR2.Region,
+ 		})
+ 		if err != nil {
+ 			return cloudJobLaunchedMsg{jobID: job.ID, err: fmt.Errorf("create R2 client: %w", err)}
+diff --git a/internal/ui/dashboard/model.go b/internal/ui/dashboard/model.go
+index 6cadd7e8..11625431 100644
+--- a/internal/ui/dashboard/model.go
++++ b/internal/ui/dashboard/model.go
+@@ -434,6 +434,8 @@ func NewModelWithOptions(database *sql.DB, opts ModelOptions) Model {
+ 					AccessKeyID:     r2Cfg.AccessKeyID,
+ 					SecretAccessKey: r2Cfg.SecretAccessKey,
+ 					Bucket:          r2Cfg.Bucket,
++					Endpoint:        r2Cfg.Endpoint,
++					Region:          r2Cfg.Region,
+ 				})
+ 				if err != nil {
+ 					slog.Warn("R2 client init failed", "component", "tui", "error", err)

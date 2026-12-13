@@ -4,6 +4,7 @@ set -eu
 weft_commit=9e574b66fccd4d7bb9d6b2d80ec390386725d11a
 weft_repository="${MULTISERVER_WEFT_REPOSITORY:-https://github.com/osteele/weft.git}"
 output="${MULTISERVER_WEFT_OUTPUT:-$HOME/.local/bin/weft}"
+script_directory=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 work_directory=$(mktemp -d "${TMPDIR:-/tmp}/multiserver-weft-build.XXXXXX")
 trap 'rm -rf "$work_directory"' EXIT HUP INT TERM
 
@@ -29,6 +30,8 @@ if [ "$actual_commit" != "$weft_commit" ]; then
     echo "Fetched Weft revision does not match the pinned commit" >&2
     exit 1
 fi
+git -C "$work_directory" apply --check "$script_directory/patches/weft-s3-compatible-endpoint.patch"
+git -C "$work_directory" apply "$script_directory/patches/weft-s3-compatible-endpoint.patch"
 (
     cd "$work_directory"
     CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$output" .

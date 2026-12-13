@@ -4,9 +4,21 @@ MultiServer can delegate execution to a pinned Weft CLI while keeping the Resear
 
 The adapter sends the selected ResearchHub node, resource request, exact GPU indices, mapped named asset inputs, output allowlist, and an idempotency key. The Weft source snapshot and returned source pin are associated with the ResearchHub job. ResearchHub polls status, routes cancellation and log requests, retrieves declared outputs with `weft artifact get`, verifies the files during archive publication, and records the archive result in its own registry.
 
-The pinned Weft revision currently requires Cloudflare R2 when any `weft run` pins a source snapshot. `--no-sync` skips the immediate on-prem sync but does not bypass source snapshot upload. Its R2 client constructs a Cloudflare endpoint from an account ID, so an on-prem S3-compatible endpoint is not configurable in this revision. The active MultiServer deployment has no Cloudflare R2 credentials. Weft can discover hosts and run its user-space agent locally, but the execution adapter cannot submit jobs until source pinning gains an on-prem content store or compatible R2 endpoint support is implemented.
+The pinned upstream Weft revision requires object storage when `weft run` pins a source snapshot. `--no-sync` skips immediate on-prem synchronization but does not skip source snapshot upload. MultiServer's build script now applies `patches/weft-s3-compatible-endpoint.patch` to the pinned revision. The patch adds an optional S3-compatible endpoint to the Weft R2 configuration, uses path-style requests and the `us-east-1` signing region for custom endpoints, and configures each worker's rclone remote from the same settings. With this patched build, source snapshots can use an on-prem S3-compatible store. The endpoint and bucket must be reachable from both the node 45 control process and every enabled Weft worker.
 
-The adapter targets Weft commit `9e574b66fccd4d7bb9d6b2d80ec390386725d11a`, which has no published release tag. Build it with `deploy/build-weft.sh`. The script verifies the fetched commit before compiling and places the binary at `~/.local/bin/weft` by default.
+Configure the store under `[vastai.r2]` in Weft's isolated `config.toml`:
+
+```toml
+[vastai.r2]
+endpoint = "http://10.10.0.37:9000"
+access_key_id = "<store access key>"
+secret_access_key = "<store secret key>"
+bucket = "researchhub"
+```
+
+`account_id` may remain empty when `endpoint` is set. Keep the credentials in Weft's private configuration and ensure the bucket already exists. The example endpoint and bucket are placeholders. The active node 45 deployment has not been configured with an S3-compatible store, and the patched binary has not yet been built or used for a source-pin smoke run. A read-only check of node 37 on 2026-12-13 found no MinIO, MinIO client, or rclone executable, no listener on ports 9000, 9001, or 9100, and about 943 GB free on the archive filesystem. An S3-compatible service still needs to be selected and deployed before the smoke run.
+
+The adapter targets upstream Weft commit `9e574b66fccd4d7bb9d6b2d80ec390386725d11a`, which has no published release tag. Build the pinned, patched binary with `deploy/build-weft.sh`. The script verifies the fetched commit, checks and applies the local patch, then places the binary at `~/.local/bin/weft` by default.
 
 ## Control-node setup
 
