@@ -119,6 +119,63 @@ class CleanupManagerTests(unittest.TestCase):
         self.assertTrue(self.cache_file.exists())
         self.assertIn("file changed since preview", result["last_failures"][0]["error"])
 
+    def test_failed_source_snapshot_requires_manifest_and_rebuildable_revision(self):
+        os.utime(self.cache_file, None)
+        old = time.time() - 40 * 86400
+        job = self.jobs.submit({
+            "name": "failed-source", "working_directory": "/srv/project",
+            "command": ["python", "train.py"], "git_revision": "c" * 40,
+        })
+        snapshot_path = "/worker/state/snapshots/" + job["job_id"]
+        with self.jobs._connect() as connection:
+            connection.execute(
+                "UPDATE jobs SET state='failed',assigned_node='37',updated_at=?,remote_state_path=?,source_snapshot_path=?,source_snapshot_status='ready' WHERE job_id=?",
+                (old, "/worker/state/" + job["job_id"] + ".json", snapshot_path, job["job_id"]),
+            )
+        self.manager.snapshot_config = {"nodes": {"37": {"ssh_host": "worker-37"}}}
+        finished_at = old
+        def remote_operation(_host, operation, **_data):
+            if operation == "inspect_git_snapshot":
+                return {
+                    "job_id": job["job_id"], "status": "failed", "finished_at": finished_at,
+                    "snapshot_path": snapshot_path, "revision": "c" * 40,
+                    "allocated_bytes": 4096, "rebuildable": True, "snapshot_exists": True,
+                }
+            return {"cleaned": True, "already_removed": False}
+
+        with patch("multiserver.cli.call_endpoint", side_effect=remote_operation) as endpoint:
+            plan = self.manager.preview()
+            self.assertEqual(plan["source_snapshots"][0]["path"], snapshot_path)
+            endpoint.reset_mock()
+            result = self.manager.apply(plan["plan_id"], "DELETE " + plan["plan_id"])
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(result["reclaimed_bytes"], 4096)
+        self.assertEqual(self.jobs.get(job["job_id"])["source_snapshot_status"], "cleaned")
+        self.assertEqual(endpoint.call_args.kwargs["retention_before"], plan["created_at"] - 30 * 86400)
+
+    def test_failed_source_snapshot_without_rebuildable_commit_is_skipped(self):
+        os.utime(self.cache_file, None)
+        old = time.time() - 40 * 86400
+        job = self.jobs.submit({
+            "name": "unrecoverable-source", "working_directory": "/srv/project",
+            "command": ["python", "train.py"], "git_revision": "d" * 40,
+        })
+        with self.jobs._connect() as connection:
+            connection.execute(
+                "UPDATE jobs SET state='failed',assigned_node='37',updated_at=?,remote_state_path=?,source_snapshot_path=?,source_snapshot_status='ready' WHERE job_id=?",
+                (old, "/worker/state/" + job["job_id"] + ".json", "/worker/state/snapshots/" + job["job_id"], job["job_id"]),
+            )
+        self.manager.snapshot_config = {"nodes": {"37": {"ssh_host": "worker-37"}}}
+        with patch("multiserver.cli.call_endpoint", return_value={
+            "job_id": job["job_id"], "status": "failed", "finished_at": old,
+            "snapshot_path": "/worker/state/snapshots/" + job["job_id"],
+            "revision": "d" * 40, "allocated_bytes": 4096,
+            "rebuildable": False, "snapshot_exists": True,
+        }):
+            plan = self.manager.preview()
+        self.assertEqual(plan["source_snapshots"], [])
+        self.assertIn("source revision is unavailable", plan["skipped"][0]["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

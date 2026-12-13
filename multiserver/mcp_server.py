@@ -12,10 +12,15 @@ from .experiments import compare_experiments
 from .lifecycle import CleanupManager
 from .projects import list_projects
 from .sweeps import expand_parameter_sweep
+from .node_registry import NodeRegistry
 
 
 TOOLS = [
     {"name":"get_cluster_status","description":"Read live CPU, memory, GPU, disk and process status for registered nodes.","inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
+    {"name":"list_cluster_nodes","description":"List enabled and disabled cluster nodes without credentials.","inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
+    {"name":"add_cluster_node","description":"Register a new worker node using its SSH alias and absolute managed paths.","inputSchema":{"type":"object","properties":{"node_id":{"type":"string"},"ssh_host":{"type":"string"},"audit_paths":{"type":"array","items":{"type":"string"},"minItems":1},"usage_paths":{"type":"array","items":{"type":"string"}},"worker_state_dir":{"type":"string"},"worker_asset_cache":{"type":"string"},"worker_fetch_launcher":{"type":"string"},"weft_host":{"type":"string"}},"required":["node_id","ssh_host","audit_paths"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
+    {"name":"remove_cluster_node","description":"Deactivate a node after its queued and running tasks finish. Historical node details remain available.","inputSchema":{"type":"object","properties":{"node_id":{"type":"string"}},"required":["node_id"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
+    {"name":"enable_cluster_node","description":"Reactivate a previously configured cluster node.","inputSchema":{"type":"object","properties":{"node_id":{"type":"string"}},"required":["node_id"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
     {"name":"search_assets","description":"Search registered datasets, checkpoints and experiment artifacts.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"asset_type":{"type":"string"},"project_id":{"type":"string"},"pinned":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":1000}},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"list_projects","description":"List project IDs represented in experiment and asset records.","inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"search_experiments","description":"Search persisted experiments by name, project or status.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"project_id":{"type":"string"},"state":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":1000}},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
@@ -25,7 +30,7 @@ TOOLS = [
     {"name":"get_experiment_logs","description":"Read the most recent output from a remote experiment log.","inputSchema":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"compare_experiments","description":"Compare recorded configurations and registered outputs for experiment IDs.","inputSchema":{"type":"object","properties":{"experiment_ids":{"type":"array","items":{"type":"string"},"minItems":2}},"required":["experiment_ids"],"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"archive_experiment","description":"Publish an explicit output allowlist and register verified artifacts.","inputSchema":{"type":"object","properties":{"run_id":{"type":"string"},"source":{"type":"string"},"outputs":{"type":"array","items":{"type":"string"},"minItems":1},"metadata":{"type":"object"}},"required":["run_id","source","outputs"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
-    {"name":"preview_cleanup","description":"Build and persist an exact cleanup manifest for configured cache roots. This tool does not delete files.","inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
+    {"name":"preview_cleanup","description":"Build and persist an exact cleanup manifest for configured cache roots and eligible expired failed-job source snapshots. This tool does not delete files.","inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
     {"name":"apply_cleanup","description":"Apply a previously previewed exact cleanup manifest after exact plan-ID confirmation.","inputSchema":{"type":"object","properties":{"plan_id":{"type":"string"},"confirmation":{"type":"string"}},"required":["plan_id","confirmation"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":True}},
     {"name":"run_next_experiment","description":"Schedule and start one feasible queued experiment on a registered worker.","inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
     {"name":"cancel_experiment","description":"Explicitly cancel a queued or running experiment.","inputSchema":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":True}},
@@ -37,20 +42,42 @@ class Gateway:
         config_path = config_path or os.environ.get("MULTISERVER_CONFIG")
         if not config_path:
             raise ValueError("Set MULTISERVER_CONFIG to a private cluster configuration")
-        self.config = json.loads(Path(config_path).read_text())
+        self.config_path = Path(config_path).expanduser().resolve(strict=True)
+        self.config = json.loads(self.config_path.read_text())
         self.password = os.environ.get("MULTISERVER_SSH_PASSWORD")
         database = self.config.get("task_database", str(Path.home() / ".local/share/multiserver/jobs.sqlite3"))
         self.jobs = JobQueue(database)
         self.assets = AssetRegistry(database)
+        self.node_registry = NodeRegistry(self.config_path, database)
         roots = self.config.get("managed_cache_roots", [])
         self.cleanup = CleanupManager(
             database, roots, self.config.get("cleanup_retention_days", 30),
-            self.config.get("cleanup_plan_dir"),
-        ) if roots else None
+            self.config.get("cleanup_plan_dir"), snapshot_config=self.config,
+            password=self.password,
+        ) if roots or self.config.get("nodes") else None
 
     def call(self, name, arguments):
         if name == "get_cluster_status":
             return cluster_status(self.config, password=self.password)
+        if name == "list_cluster_nodes":
+            return self.node_registry.list()
+        if name == "add_cluster_node":
+            node_id = arguments["node_id"]
+            values = {key: value for key, value in arguments.items() if key != "node_id"}
+            result = self.node_registry.add(node_id, values)
+            self.config.clear()
+            self.config.update(json.loads(self.config_path.read_text()))
+            return result
+        if name == "remove_cluster_node":
+            result = self.node_registry.disable(arguments["node_id"])
+            self.config.clear()
+            self.config.update(json.loads(self.config_path.read_text()))
+            return result
+        if name == "enable_cluster_node":
+            result = self.node_registry.enable(arguments["node_id"])
+            self.config.clear()
+            self.config.update(json.loads(self.config_path.read_text()))
+            return result
         if name == "search_assets":
             return self.assets.search(
                 query=arguments.get("query"), asset_type=arguments.get("asset_type"),

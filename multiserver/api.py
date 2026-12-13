@@ -17,6 +17,7 @@ from .experiments import compare_experiments
 from .lifecycle import CleanupManager
 from .projects import list_projects
 from .sweeps import expand_parameter_sweep
+from .node_registry import ActiveNodeJobsError, NodeAlreadyExistsError, NodeRegistry
 
 
 class JobSubmission(BaseModel):
@@ -53,6 +54,20 @@ class AssetRegistration(BaseModel):
     backup_status: str = "unknown"
 
 
+class NodeRegistration(BaseModel):
+    class Config:
+        extra = "forbid"
+
+    node_id: str
+    ssh_host: str
+    audit_paths: list[str]
+    usage_paths: list[str] = Field(default_factory=list)
+    worker_state_dir: Optional[str] = None
+    worker_asset_cache: Optional[str] = None
+    worker_fetch_launcher: Optional[str] = None
+    weft_host: Optional[str] = None
+
+
 class CleanupApproval(BaseModel):
     plan_id: str
     confirmation: str
@@ -69,17 +84,19 @@ def create_app(config_path=None, queue=None):
     )
     job_queue = queue or JobQueue(database)
     registry = AssetRegistry(database)
+    node_registry = NodeRegistry(path, database)
+    ssh_password = os.environ.get("MULTISERVER_SSH_PASSWORD")
     cleanup_roots = config.get("managed_cache_roots", [])
     cleanup = CleanupManager(
         database, cleanup_roots, config.get("cleanup_retention_days", 30),
-        config.get("cleanup_plan_dir"),
-    ) if cleanup_roots else None
+        config.get("cleanup_plan_dir"), snapshot_config=config,
+        password=ssh_password,
+    ) if cleanup_roots or config.get("nodes") else None
     app = FastAPI(title="MultiServer API", version="0.1.0")
     app.state.config = config
     app.state.queue = job_queue
     app.state.assets = registry
     app.state.cleanup = cleanup
-    ssh_password = os.environ.get("MULTISERVER_SSH_PASSWORD")
     dashboard = Path(__file__).with_name("dashboard")
     app.mount("/dashboard", StaticFiles(directory=dashboard), name="dashboard")
 
@@ -98,6 +115,50 @@ def create_app(config_path=None, queue=None):
         for node_id, node in nodes.items():
             node["reserved_gpu_indices"] = reservations.get(node_id, [])
         return nodes
+
+    def reload_config():
+        config.clear()
+        config.update(json.loads(path.read_text()))
+
+    @app.get("/api/cluster/nodes")
+    def list_cluster_nodes():
+        return node_registry.list()
+
+    @app.post("/api/cluster/nodes", status_code=201)
+    def add_cluster_node(node: NodeRegistration):
+        values = (
+            node.model_dump(exclude={"node_id"})
+            if hasattr(node, "model_dump") else node.dict(exclude={"node_id"})
+        )
+        values = {key: value for key, value in values.items() if value is not None}
+        try:
+            result = node_registry.add(node.node_id, values)
+            reload_config()
+            return result
+        except NodeAlreadyExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.delete("/api/cluster/nodes/{node_id}")
+    def remove_cluster_node(node_id: str):
+        try:
+            result = node_registry.disable(node_id)
+            reload_config()
+            return result
+        except ActiveNodeJobsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/cluster/nodes/{node_id}/enable")
+    def enable_cluster_node(node_id: str):
+        try:
+            result = node_registry.enable(node_id)
+            reload_config()
+            return result
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
 
     @app.post("/api/storage/cleanup/preview")
     def preview_storage_cleanup():
