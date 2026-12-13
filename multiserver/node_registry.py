@@ -73,7 +73,7 @@ class NodeRegistry:
             node = config.get("nodes", {}).get(node_id)
             if node is None:
                 raise ValueError("Unknown node ID: " + node_id)
-            node["enabled"] = True
+            node.pop("enabled", None)
             self._write_config(config)
         return {"node_id": node_id, "enabled": True}
 

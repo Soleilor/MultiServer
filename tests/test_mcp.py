@@ -43,7 +43,7 @@ class McpTests(unittest.TestCase):
         self.assertFalse(removed["enabled"])
         enabled = self.gateway.call("enable_cluster_node", {"node_id": "node-a"})
         self.assertTrue(enabled["enabled"])
-        self.assertTrue(self.gateway.config["nodes"]["node-a"]["enabled"])
+        self.assertTrue(self.gateway.config["nodes"]["node-a"].get("enabled", True))
 
     def test_submit_and_search_tools_use_persistent_queue(self):
         submitted = self.gateway.call("submit_experiment", {
