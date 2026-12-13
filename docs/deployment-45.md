@@ -1,6 +1,8 @@
 # MultiServer on node 45
 
-Deployment snapshot: 2026-12-11.
+Deployment snapshot: 2026-12-13.
+
+- On 2026-12-13, the clean user-space checkout was fast-forwarded from `c73c9ca` to `6a6e6cf`. The API and scheduler sessions were restarted with no queued or running jobs. Mihomo remained running. The post-deployment health check passed, the node registry returned six configured servers, and telemetry reported all six online. The live registry was inspected without changing production node configuration.
 
 - Control plane, SQLite state and canonical artifact store run as user `liq` on `gpu45`.
 - REST API and Dashboard bind to `10.10.0.45:8766`. Port 8765 is occupied by another user's service and was left untouched.
