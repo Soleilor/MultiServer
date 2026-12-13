@@ -16,14 +16,14 @@ class JobArchiveTests(unittest.TestCase):
             root = Path(directory)
             queue = JobQueue(root / "state.sqlite3")
             job = queue.submit({
-                "name": "evaluation", "project": "frb", "git_revision": "abc123",
+                "name": "evaluation", "project": "frb", "git_revision": "a" * 40,
                 "seed": 7, "inputs": ["dataset-v1"],
                 "working_directory": "/srv/project/run",
                 "command": ["python", "evaluate.py"], "outputs": ["metrics.json"],
             })
             with queue._connect() as connection:
                 connection.execute(
-                    "UPDATE jobs SET state='succeeded',assigned_node='36' WHERE job_id=?",
+                    "UPDATE jobs SET state='succeeded',assigned_node='36',execution_working_directory='/srv/snapshot/run' WHERE job_id=?",
                     (job["job_id"],),
                 )
             calls = []
@@ -46,9 +46,32 @@ class JobArchiveTests(unittest.TestCase):
             self.assertEqual(result["artifact_archive_status"], "uploaded")
             self.assertEqual(result["artifact_run_id"], "job-" + job["job_id"])
             self.assertEqual(calls[0]["outputs"], ["metrics.json"])
-            self.assertEqual(calls[0]["metadata"]["git_revision"], "abc123")
+            self.assertEqual(calls[0]["metadata"]["git_revision"], "a" * 40)
             self.assertEqual(calls[0]["metadata"]["seed"], 7)
             endpoint.assert_called_once()
+            self.assertEqual(endpoint.call_args.kwargs["working_directory"], "/srv/snapshot/run")
+
+    def test_success_without_outputs_releases_source_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            queue = JobQueue(root / "state.sqlite3")
+            job = queue.submit({
+                "name": "source-only", "working_directory": "/srv/project",
+                "command": ["true"], "git_revision": "b" * 40,
+            })
+            with queue._connect() as connection:
+                connection.execute(
+                    "UPDATE jobs SET state='succeeded',assigned_node='37',remote_state_path='/worker/state/job.json',source_snapshot_path='/worker/state/snapshots/job',source_snapshot_status='ready' WHERE job_id=?",
+                    (job["job_id"],),
+                )
+            with patch("multiserver.cli.call_endpoint", return_value={"cleaned": True}) as endpoint:
+                result = refresh_job({"nodes": {"37": {"ssh_host": "worker-37"}}}, queue, queue.get(job["job_id"]))
+            self.assertEqual(result["source_snapshot_status"], "cleaned")
+            endpoint.assert_called_once_with(
+                "worker-37", "cleanup_git_snapshot", password=None,
+                job_id=job["job_id"], state_dir="/worker/state",
+                state_path="/worker/state/job.json",
+            )
 
     def test_archive_error_is_recorded_for_later_retry(self):
         with tempfile.TemporaryDirectory() as directory:

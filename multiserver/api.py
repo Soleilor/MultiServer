@@ -15,6 +15,9 @@ from .assets import AssetRegistry
 from .jobs import JobQueue
 from .experiments import compare_experiments
 from .lifecycle import CleanupManager
+from .projects import list_projects
+from .sweeps import expand_parameter_sweep
+from .node_registry import ActiveNodeJobsError, NodeAlreadyExistsError, NodeRegistry
 
 
 class JobSubmission(BaseModel):
@@ -29,6 +32,10 @@ class JobSubmission(BaseModel):
     inputs: list[str] = Field(default_factory=list)
     outputs: list[str] = Field(default_factory=list)
     depends_on: list[str] = Field(default_factory=list)
+
+
+class ParameterSweepSubmission(JobSubmission):
+    parameters: dict[str, list]
 
 
 class AssetRegistration(BaseModel):
@@ -47,6 +54,20 @@ class AssetRegistration(BaseModel):
     backup_status: str = "unknown"
 
 
+class NodeRegistration(BaseModel):
+    class Config:
+        extra = "forbid"
+
+    node_id: str
+    ssh_host: str
+    audit_paths: list[str]
+    usage_paths: list[str] = Field(default_factory=list)
+    worker_state_dir: Optional[str] = None
+    worker_asset_cache: Optional[str] = None
+    worker_fetch_launcher: Optional[str] = None
+    weft_host: Optional[str] = None
+
+
 class CleanupApproval(BaseModel):
     plan_id: str
     confirmation: str
@@ -63,17 +84,19 @@ def create_app(config_path=None, queue=None):
     )
     job_queue = queue or JobQueue(database)
     registry = AssetRegistry(database)
+    node_registry = NodeRegistry(path, database)
+    ssh_password = os.environ.get("MULTISERVER_SSH_PASSWORD")
     cleanup_roots = config.get("managed_cache_roots", [])
     cleanup = CleanupManager(
         database, cleanup_roots, config.get("cleanup_retention_days", 30),
-        config.get("cleanup_plan_dir"),
-    ) if cleanup_roots else None
+        config.get("cleanup_plan_dir"), snapshot_config=config,
+        password=ssh_password,
+    ) if cleanup_roots or config.get("nodes") else None
     app = FastAPI(title="MultiServer API", version="0.1.0")
     app.state.config = config
     app.state.queue = job_queue
     app.state.assets = registry
     app.state.cleanup = cleanup
-    ssh_password = os.environ.get("MULTISERVER_SSH_PASSWORD")
     dashboard = Path(__file__).with_name("dashboard")
     app.mount("/dashboard", StaticFiles(directory=dashboard), name="dashboard")
 
@@ -87,7 +110,55 @@ def create_app(config_path=None, queue=None):
 
     @app.get("/api/cluster")
     def get_cluster():
-        return cluster_status(config, password=ssh_password)
+        nodes = cluster_status(config, password=ssh_password)
+        reservations = job_queue.reservations_by_node()
+        for node_id, node in nodes.items():
+            node["reserved_gpu_indices"] = reservations.get(node_id, [])
+        return nodes
+
+    def reload_config():
+        config.clear()
+        config.update(json.loads(path.read_text()))
+
+    @app.get("/api/cluster/nodes")
+    def list_cluster_nodes():
+        return node_registry.list()
+
+    @app.post("/api/cluster/nodes", status_code=201)
+    def add_cluster_node(node: NodeRegistration):
+        values = (
+            node.model_dump(exclude={"node_id"})
+            if hasattr(node, "model_dump") else node.dict(exclude={"node_id"})
+        )
+        values = {key: value for key, value in values.items() if value is not None}
+        try:
+            result = node_registry.add(node.node_id, values)
+            reload_config()
+            return result
+        except NodeAlreadyExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.delete("/api/cluster/nodes/{node_id}")
+    def remove_cluster_node(node_id: str):
+        try:
+            result = node_registry.disable(node_id)
+            reload_config()
+            return result
+        except ActiveNodeJobsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/cluster/nodes/{node_id}/enable")
+    def enable_cluster_node(node_id: str):
+        try:
+            result = node_registry.enable(node_id)
+            reload_config()
+            return result
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
 
     @app.post("/api/storage/cleanup/preview")
     def preview_storage_cleanup():
@@ -105,9 +176,9 @@ def create_app(config_path=None, queue=None):
             raise HTTPException(status_code=409, detail=str(exc))
 
     @app.get("/api/jobs")
-    def list_jobs(state: Optional[str] = None, limit: int = 100):
+    def list_jobs(state: Optional[str] = None, limit: int = 100, project_id: Optional[str] = None):
         try:
-            jobs = job_queue.list(state=state, limit=limit)
+            jobs = job_queue.list(state=state, limit=limit, project_id=project_id)
             return [refresh_job(config, job_queue, job, password=ssh_password) for job in jobs]
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
@@ -119,6 +190,10 @@ def create_app(config_path=None, queue=None):
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
+    @app.get("/api/projects")
+    def get_projects():
+        return list_projects(job_queue, registry)
+
     @app.get("/api/assets")
     def search_assets(
         query: Optional[str] = None,
@@ -127,11 +202,12 @@ def create_app(config_path=None, queue=None):
         pinned: Optional[bool] = None,
         limit: int = 100,
         experiment_id: Optional[str] = None,
+        offset: int = 0,
     ):
         try:
             return registry.search(
                 query=query, asset_type=asset_type, project_id=project_id,
-                pinned=pinned, limit=limit, experiment_id=experiment_id,
+                pinned=pinned, limit=limit, experiment_id=experiment_id, offset=offset,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
@@ -168,11 +244,26 @@ def create_app(config_path=None, queue=None):
     @app.post("/api/jobs", status_code=201)
     def submit_job(submission: JobSubmission):
         values = submission.model_dump() if hasattr(submission, "model_dump") else submission.dict()
-        return job_queue.submit(values)
+        try:
+            return job_queue.submit(values)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.post("/api/jobs/sweep", status_code=201)
+    def submit_parameter_sweep(submission: ParameterSweepSubmission):
+        values = submission.model_dump() if hasattr(submission, "model_dump") else submission.dict()
+        try:
+            sweep_id, specifications = expand_parameter_sweep(values)
+            jobs = job_queue.submit_many(specifications)
+            return {"sweep_id": sweep_id, "job_count": len(jobs), "jobs": jobs}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
 
     @app.post("/api/jobs/schedule")
     def schedule_job():
-        return job_queue.reserve_next(cluster_status(config))
+        return job_queue.reserve_next(
+            cluster_status(config, password=ssh_password), config.get("input_locations"),
+        )
 
     @app.post("/api/jobs/run-next")
     def execute_next_job():
@@ -183,6 +274,9 @@ def create_app(config_path=None, queue=None):
         try:
             job = job_queue.get(job_id)
             if job["state"] == "running":
+                if job.get("execution_backend") == "weft":
+                    from .weft_backend import WeftBackend
+                    return WeftBackend(config, password=ssh_password).cancel(job["backend_job_id"])
                 node = config["nodes"].get(job["assigned_node"])
                 if not node or not node.get("ssh_host"):
                     raise HTTPException(status_code=409, detail="Assigned node is not configured")
@@ -207,6 +301,10 @@ def create_app(config_path=None, queue=None):
     def get_logs(job_id):
         try:
             job = job_queue.get(job_id)
+            if job.get("execution_backend") == "weft":
+                from .weft_backend import WeftBackend
+                logs = WeftBackend(config, password=ssh_password).logs(job["backend_job_id"])
+                return {"job_id": job["job_id"], "content": logs}
             node = config["nodes"].get(job["assigned_node"])
             if not node or not job.get("log_path"):
                 raise HTTPException(status_code=409, detail="Job has no remote log")

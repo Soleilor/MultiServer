@@ -25,12 +25,25 @@ class McpTests(unittest.TestCase):
         by_name = {tool["name"]: tool for tool in TOOLS}
         required = {
             "get_cluster_status", "search_assets", "list_projects", "search_experiments",
-            "submit_experiment", "get_experiment_status", "get_experiment_logs",
+            "submit_experiment", "submit_parameter_sweep", "get_experiment_status", "get_experiment_logs",
             "compare_experiments", "archive_experiment", "preview_cleanup",
+            "list_cluster_nodes", "add_cluster_node", "remove_cluster_node", "enable_cluster_node",
         }
         self.assertTrue(required.issubset(by_name))
         self.assertTrue(by_name["search_assets"]["annotations"]["readOnlyHint"])
         self.assertFalse(by_name["submit_experiment"]["annotations"]["readOnlyHint"])
+
+    def test_node_management_tools_update_registry_and_live_gateway_config(self):
+        added = self.gateway.call("add_cluster_node", {
+            "node_id": "node-a", "ssh_host": "lab-a", "audit_paths": ["/srv/data"],
+        })
+        self.assertEqual(added["enabled"], True)
+        self.assertEqual(self.gateway.call("list_cluster_nodes", {})[0]["node_id"], "node-a")
+        removed = self.gateway.call("remove_cluster_node", {"node_id": "node-a"})
+        self.assertFalse(removed["enabled"])
+        enabled = self.gateway.call("enable_cluster_node", {"node_id": "node-a"})
+        self.assertTrue(enabled["enabled"])
+        self.assertTrue(self.gateway.config["nodes"]["node-a"]["enabled"])
 
     def test_submit_and_search_tools_use_persistent_queue(self):
         submitted = self.gateway.call("submit_experiment", {
@@ -40,6 +53,14 @@ class McpTests(unittest.TestCase):
         found = self.gateway.call("search_experiments", {"query": "pilot"})
         self.assertEqual(found[0]["job_id"], submitted["job_id"])
         self.assertEqual(found[0]["state"], "queued")
+
+    def test_parameter_sweep_tool_persists_each_combination(self):
+        result = self.gateway.call("submit_parameter_sweep", {
+            "name": "mcp-sweep", "command": ["python", "run.py", "${seed}"],
+            "working_directory": "/tmp", "parameters": {"seed": [1, 2]},
+        })
+        self.assertEqual(result["job_count"], 2)
+        self.assertEqual(len({job["spec"]["sweep_id"] for job in result["jobs"]}), 1)
 
     def test_cleanup_preview_writes_plan_without_deleting_files(self):
         result = self.gateway.call("preview_cleanup", {})
