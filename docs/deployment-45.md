@@ -2,7 +2,8 @@
 
 Deployment snapshot: 2026-12-13.
 
-- On 2026-12-13, the clean user-space checkout was fast-forwarded from `c73c9ca` to `6a6e6cf`. The API and scheduler sessions were restarted with no queued or running jobs. Mihomo remained running. The post-deployment health check passed, the node registry returned six configured servers, and telemetry reported all six online. The live registry was inspected without changing production node configuration.
+- On 2026-12-13, the clean user-space checkout was fast-forwarded from `c73c9ca` through `6a6e6cf` to `ccb2e47`. The API and scheduler sessions were restarted with no queued or running jobs. Mihomo remained running. The health check passed, the node registry returned six configured servers, and telemetry reported all six online.
+- The live node registry was exercised on 2026-12-13 with an empty task queue. Node 36 was disabled through REST, the scheduler logged a reload containing the other five enabled nodes, and REST telemetry omitted node 36. The node was re-enabled through REST, the scheduler logged the six-node configuration, and all six nodes returned online. No task was active before or after the check.
 
 - Control plane, SQLite state and canonical artifact store run as user `liq` on `gpu45`.
 - REST API and Dashboard bind to `10.10.0.45:8766`. Port 8765 is occupied by another user's service and was left untouched.
