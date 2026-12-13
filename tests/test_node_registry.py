@@ -38,7 +38,8 @@ class NodeRegistryTests(unittest.TestCase):
         config = json.loads(self.config_path.read_text())
         self.assertEqual(config["other_setting"], "preserved")
         self.assertEqual(config["nodes"]["node-b"]["ssh_host"], "lab-b")
-        self.assertTrue(config["nodes"]["node-b"]["enabled"])
+        self.assertTrue(config["nodes"]["node-b"].get("enabled", True))
+        self.assertNotIn("enabled", config["nodes"]["node-b"])
 
     def test_duplicate_node_requires_explicit_reactivation(self):
         with self.assertRaisesRegex(ValueError, "already exists"):
@@ -83,6 +84,32 @@ class NodeRegistryTests(unittest.TestCase):
         self.assertEqual(set(status), {"node-a"})
         self.assertEqual(endpoint.call_count, 1)
 
+    def test_scheduler_logs_node_registry_changes(self):
+        self.config_path.write_text(json.dumps({
+            "nodes": {"node-c": {"ssh_host": "lab-c", "audit_paths": ["/srv/c"]}},
+        }))
+        calls = []
+
+        class StopScheduler(BaseException):
+            pass
+
+        def run_once(config, queue, password=None):
+            calls.append(tuple(config["nodes"]))
+            if len(calls) == 1:
+                self.config_path.write_text(json.dumps({
+                    "nodes": {"node-d": {"ssh_host": "lab-d", "audit_paths": ["/srv/d"]}},
+                }))
+                return {"status": "no_feasible_job"}
+            raise StopScheduler()
+
+        output = StringIO()
+        with patch("multiserver.cli.run_next_job", side_effect=run_once), redirect_stdout(output):
+            with self.assertRaises(StopScheduler):
+                scheduler_loop({}, self.database, interval=1, config_path=self.config_path)
+        self.assertEqual(calls, [("node-c",), ("node-d",)])
+        events = [json.loads(line)["event"] for line in output.getvalue().splitlines()]
+        self.assertEqual(events, ["node_registry_loaded", "node_registry_reloaded"])
+
     def test_scheduler_reloads_node_config_before_scheduling(self):
         self.config_path.write_text(json.dumps({
             "nodes": {"node-c": {"ssh_host": "lab-c", "audit_paths": ["/srv/c"]}},
@@ -92,7 +119,7 @@ class NodeRegistryTests(unittest.TestCase):
         def run_once(config, queue, password=None):
             seen.update(config)
             return {"status": "no_feasible_job"}
-        with patch("multiserver.cli.run_next_job", side_effect=run_once):
+        with patch("multiserver.cli.run_next_job", side_effect=run_once), redirect_stdout(StringIO()):
             scheduler_loop({}, self.database, stop_when_idle=True, config_path=self.config_path)
         self.assertEqual(set(seen["nodes"]), {"node-c"})
 
@@ -107,11 +134,11 @@ class NodeRegistryTests(unittest.TestCase):
         output = StringIO()
         with patch("sys.argv", ["multiserver", "--config", str(self.config_path), "cluster", "remove", "node-b"]), redirect_stdout(output):
             self.assertEqual(main(), 0)
-        self.assertFalse(json.loads(self.config_path.read_text())["nodes"]["node-b"]["enabled"])
+        self.assertFalse(json.loads(self.config_path.read_text())["nodes"]["node-b"].get("enabled", True))
         output = StringIO()
         with patch("sys.argv", ["multiserver", "--config", str(self.config_path), "cluster", "enable", "node-b"]), redirect_stdout(output):
             self.assertEqual(main(), 0)
-        self.assertTrue(json.loads(self.config_path.read_text())["nodes"]["node-b"]["enabled"])
+        self.assertTrue(json.loads(self.config_path.read_text())["nodes"]["node-b"].get("enabled", True))
 
     def test_unknown_node_cannot_be_enabled_or_disabled(self):
         with self.assertRaisesRegex(ValueError, "Unknown node"):

@@ -338,12 +338,28 @@ def scheduler_loop(config, database, interval=20, password=None, stop_when_idle=
     if interval < 1:
         raise ValueError("scheduler interval must be at least one second")
     queue = JobQueue(database)
+    previous_node_registry = None
     while True:
         if config_path is not None:
             try:
                 latest_config = json.loads(Path(config_path).read_text())
                 if not isinstance(latest_config, dict):
                     raise ValueError("Cluster configuration must be a JSON object")
+                latest_nodes = latest_config.get("nodes", {})
+                if not isinstance(latest_nodes, dict):
+                    raise ValueError("Cluster nodes must be a JSON object")
+                node_registry = json.dumps(latest_nodes, sort_keys=True, separators=(",", ":"))
+                if node_registry != previous_node_registry:
+                    event = "node_registry_loaded" if previous_node_registry is None else "node_registry_reloaded"
+                    enabled_nodes = sorted(
+                        node_id for node_id, node in latest_nodes.items()
+                        if node.get("enabled", True)
+                    )
+                    print(json.dumps({
+                        "event": event,
+                        "enabled_nodes": enabled_nodes,
+                    }, ensure_ascii=False), flush=True)
+                    previous_node_registry = node_registry
                 config.clear()
                 config.update(latest_config)
             except (OSError, ValueError) as exc:
