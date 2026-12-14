@@ -450,23 +450,7 @@ print(json.dumps(paths))
 def automatic_output_cleanup_paths(node, spec):
     if spec.get("git_revision"):
         return []
-    working_directory = Path(spec.get("working_directory", ""))
-    if not working_directory.is_absolute():
-        return []
-    roots = [
-        Path(os.path.abspath(str(Path(root).expanduser())))
-        for root in node.get("managed_temporary_roots", [])
-        if Path(root).expanduser().is_absolute()
-    ]
-    cleanup_paths = []
-    for relative in spec.get("outputs", []):
-        output = Path(relative)
-        if output.is_absolute() or ".." in output.parts:
-            continue
-        target = Path(os.path.abspath(str(working_directory / output)))
-        if any(target != root and root in target.parents for root in roots):
-            cleanup_paths.append(output.as_posix())
-    return cleanup_paths
+    return list(spec.get("outputs", []))
 
 
 def run_next_job(config, queue, password=None):
@@ -763,8 +747,13 @@ def refresh_job(config, queue, job, password=None):
                 for root in node.get("managed_temporary_roots", [])
                 if Path(root).expanduser().is_absolute()
             ]
+            working_directory = job.get("execution_working_directory") or job["spec"].get("working_directory")
+            if isinstance(working_directory, str) and Path(working_directory).is_absolute():
+                task_root = Path(os.path.abspath(working_directory))
+                if task_root not in roots:
+                    roots.append(task_root)
             if not roots:
-                raise ValueError("assigned node has no managed_temporary_roots configured")
+                raise ValueError("assigned node has no absolute cleanup root")
             if job.get("execution_backend") == "weft" and not manifest:
                 captured = call_endpoint(
                     node.get("ssh_host") or node.get("weft_host"), "capture_job_cleanup_manifest",
@@ -776,7 +765,7 @@ def refresh_job(config, queue, job, password=None):
                 manifest = captured.get("manifest", [])
                 job = queue.set_job_cleanup(job["job_id"], "pending", manifest=manifest)
             for item in manifest:
-                target = Path(item.get("path", "")).resolve(strict=False)
+                target = Path(os.path.abspath(item.get("path", "")))
                 if not any(target == root or root in target.parents for root in roots):
                     raise ValueError("cleanup path is outside managed_temporary_roots: " + str(target))
             references = queue.cleanup_references(

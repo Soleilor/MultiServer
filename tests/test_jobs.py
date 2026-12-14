@@ -429,6 +429,28 @@ class JobQueueTests(unittest.TestCase):
         self.assertEqual(finished["cleanup_status"], "skipped")
         self.assertEqual(finished["cleanup_error"], "job did not succeed")
 
+    def test_cleanup_protects_source_inputs_used_by_active_jobs(self):
+        job = self.queue.submit({
+            "name": "produce-input", "working_directory": "/srv/project",
+            "outputs": ["data/events.h5"],
+        })
+        consumer = self.queue.submit({
+            "name": "consume-input", "source_inputs": [{
+                "name": "events", "node_id": "node-a", "path": "/srv/project/data",
+            }],
+        })
+        with self.queue._connect() as connection:
+            connection.execute(
+                "UPDATE jobs SET state='running',assigned_node='node-a' WHERE job_id=?",
+                (consumer["job_id"],),
+            )
+        references = self.queue.cleanup_references(
+            job["job_id"], "node-a", ["/srv/project/data/events.h5"],
+        )
+        self.assertEqual(references, [{
+            "job_id": consumer["job_id"], "reason": "active source input reference",
+        }])
+
     def test_cleanup_paths_must_be_unique_safe_relative_paths(self):
         valid = self.queue.submit({
             "name": "temporary-output", "cleanup_paths": ["tmp/result.json"],

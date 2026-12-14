@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -612,7 +613,7 @@ class JobQueue:
         return self.get(job_id)
 
     def cleanup_references(self, job_id, node_id, candidate_paths):
-        targets = {str(Path(path).resolve(strict=False)) for path in candidate_paths}
+        targets = {Path(os.path.abspath(str(Path(path)))) for path in candidate_paths}
         if not targets:
             return []
         with self._connect() as connection:
@@ -630,19 +631,31 @@ class JobQueue:
             if row["assigned_node"] not in (None, node_id):
                 continue
             working_directory = row["execution_working_directory"] or spec.get("working_directory")
-            if not isinstance(working_directory, str) or not Path(working_directory).is_absolute():
-                continue
-            root = Path(working_directory)
-            declared_paths = list(spec.get("outputs", [])) + list(spec.get("cleanup_paths", []))
-            declared_paths.extend(
-                value for value in spec.get("inputs", [])
-                if isinstance(value, str) and Path(value).is_absolute()
-            )
-            for relative in declared_paths:
-                path = Path(relative)
-                candidate = path if path.is_absolute() else root / path
-                if str(candidate.resolve(strict=False)) in targets:
+            if isinstance(working_directory, str) and Path(working_directory).is_absolute():
+                root = Path(working_directory)
+                declared_paths = list(spec.get("outputs", [])) + list(spec.get("cleanup_paths", []))
+                declared_paths.extend(
+                    value for value in spec.get("inputs", [])
+                    if isinstance(value, str) and Path(value).is_absolute()
+                )
+                if any(
+                    Path(os.path.abspath(str(path if path.is_absolute() else root / path))) in targets
+                    for path in (Path(relative) for relative in declared_paths)
+                ):
                     references.append({"job_id": row["job_id"], "reason": "active path reference"})
+                    continue
+            for source in spec.get("source_inputs", []):
+                if not isinstance(source, dict) or source.get("node_id") != node_id:
+                    continue
+                source_path = source.get("path")
+                if not isinstance(source_path, str) or not Path(source_path).is_absolute():
+                    continue
+                source_target = Path(os.path.abspath(source_path))
+                if any(
+                    target == source_target or source_target in target.parents or target in source_target.parents
+                    for target in targets
+                ):
+                    references.append({"job_id": row["job_id"], "reason": "active source input reference"})
                     break
         return references
 
