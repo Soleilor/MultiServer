@@ -18,6 +18,10 @@ deploy/archive-docs-to-37.sh <ssh-host-alias>
 
 脚本只从当前仓库向 37 上传文档，不读取或中转其他服务器上的实验数据。
 
+## Codex 使用指南
+
+面向 Codex 的任务编写、索引查找、提交预检、运行监控和产物归档流程见 [`docs/CODEX_MULTISERVER_GUIDE.md`](docs/CODEX_MULTISERVER_GUIDE.md)。日常使用时优先通过 `file_requirements` 让 MultiServer 从中央目录索引解析文件位置。
+
 ## 用户配额检查
 
 需要查询用户配额时，可在服务器用户目录中安装 `quota` 检查工具：
