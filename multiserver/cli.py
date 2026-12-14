@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -64,48 +65,57 @@ def run_ssh(host, remote_command, password=None, input_data=None, timeout=25):
             "ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
             alias, remote_command,
         ]
+        environment = None
+    else:
+        sshpass = shutil.which("sshpass") or os.environ.get("MULTISERVER_SSHPASS_BIN")
+        if not sshpass or not Path(sshpass).is_file():
+            raise RuntimeError("Password SSH requires the local sshpass executable")
+        command = [
+            sshpass, "-e", "ssh", "-o", "ConnectTimeout=8",
+            "-o", "PreferredAuthentications=password,keyboard-interactive",
+            "-o", "PubkeyAuthentication=no", alias, remote_command,
+        ]
+        environment = os.environ.copy()
+        environment["SSHPASS"] = password
+
+    try:
+        process = subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True, env=environment,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise RuntimeError("Could not start SSH for {}: {}".format(alias, exc)) from None
+
+    try:
+        stdout, stderr = process.communicate(input=input_data, timeout=timeout)
+    except subprocess.TimeoutExpired:
         try:
-            process = subprocess.run(
-                command, check=False, text=True, capture_output=True, input=input_data,
-                timeout=timeout,
-            )
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        try:
+            process.communicate(timeout=2)
         except subprocess.TimeoutExpired:
-            raise TimeoutError(
-                "SSH to {} timed out after {} seconds".format(alias, timeout)
-            ) from None
-        if process.returncode:
-            details = process.stderr.strip()[-1000:]
+            process.stdout.close()
+            process.stderr.close()
+            process.wait(timeout=2)
+        raise TimeoutError(
+            "SSH to {} timed out after {} seconds".format(alias, timeout)
+        ) from None
+
+    if process.returncode:
+        if password is None:
+            details = stderr.strip()[-1000:]
             message = "SSH to {} failed with exit status {}".format(alias, process.returncode)
             if details:
                 message += ": " + details
             raise RuntimeError(message)
-        return process.stdout
-    sshpass = shutil.which("sshpass") or os.environ.get("MULTISERVER_SSHPASS_BIN")
-    if not sshpass or not Path(sshpass).is_file():
-        raise RuntimeError("Password SSH requires the local sshpass executable")
-    command = [
-        "ssh", "-o", "ConnectTimeout=8",
-        "-o", "PreferredAuthentications=password,keyboard-interactive",
-        "-o", "PubkeyAuthentication=no", alias, remote_command,
-    ]
-    environment = os.environ.copy()
-    environment["SSHPASS"] = password
-    try:
-        process = subprocess.run(
-            [sshpass, "-e", *command],
-            check=False, text=True, capture_output=True, env=environment, input=input_data,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        raise TimeoutError(
-            "SSH to {} timed out after {} seconds".format(alias, timeout)
-        ) from None
-    if process.returncode:
         raise RuntimeError(
             f"SSH failed for {alias} with exit status {process.returncode}: "
-            f"{process.stderr.strip()}"
+            f"{stderr.strip()}"
         )
-    return process.stdout
+    return stdout
 
 
 def call_endpoint(host, operation, password=None, timeout=25, **data):
