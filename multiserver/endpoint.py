@@ -1889,10 +1889,14 @@ def dispatch(operation, data):
 
 
 if __name__ == "__main__":
-    operation = sys.argv[1]
-    request = json.load(sys.stdin)
-    if operation == "stream_tree":
-        for event in walk_tree_batches(request):
-            print(json.dumps(event, ensure_ascii=False), flush=True)
-    else:
-        print(json.dumps(dispatch(operation, request), ensure_ascii=False))
+    try:
+        operation = sys.argv[1]
+        request = json.load(sys.stdin)
+        if operation == "stream_tree":
+            for event in walk_tree_batches(request):
+                print(json.dumps(event, ensure_ascii=False), flush=True)
+        else:
+            print(json.dumps(dispatch(operation, request), ensure_ascii=False))
+    except (OSError, ValueError) as exc:
+        sys.stderr.write("{}: {}\n".format(type(exc).__name__, exc))
+        sys.exit(2)
