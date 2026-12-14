@@ -47,9 +47,9 @@
 
 ## 目录索引
 
-MultiServer 在控制端 SQLite 数据库中维护各节点已配置目录根的树索引。索引保存路径、文件类型、大小、修改时间和权限等元数据，不读取文件内容或计算哈希。归档根和配置的备份根也纳入索引。`file_requirements` 会在提交时直接查索引，无须 Codex 先逐台服务器搜索或复制文件。
+MultiServer 在控制端 SQLite 数据库中维护各节点已配置目录根的树索引。索引保存路径、文件类型、大小、修改时间和权限位等元数据，不读取文件内容或计算哈希。归档根和配置的备份根也纳入索引。`file_requirements` 会在提交时直接查索引，无须 Codex 先逐台服务器搜索或复制文件。
 
-初次使用或新增目录根后，通过 MCP `list_file_index_roots` 查看根目录和扫描状态，用 `refresh_file_index` 启动扫描。也可在 CLI 使用：
+初次使用或新增目录根后，通过 MCP `list_file_index_roots` 查看根目录和扫描状态，用 `refresh_file_index` 启动扫描。全量刷新会合并同一节点上互相包含的目录根，避免重复遍历；指定 `root_path` 时只扫描该根。也可在 CLI 使用：
 
 ```bash
 multiserver --config "$HOME/.config/multiserver/cluster.json" storage index status

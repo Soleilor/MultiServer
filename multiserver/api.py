@@ -382,16 +382,13 @@ def create_app(config_path=None, queue=None):
         configured = configured_index_roots(config)
         if node_id is not None:
             configured = [root for root in configured if root["node_id"] == node_id]
-        indexed = {
-            (item["node_id"], item["root_path"]): item
-            for item in file_index.roots(node_id=node_id)
-        }
         results = []
         for root in configured:
-            status = indexed.get((root["node_id"], root["root_path"]), {})
+            status = file_index.effective_root_status(root["node_id"], root["root_path"]) or {}
             results.append({
                 "node_id": root["node_id"], "root_path": root["root_path"],
                 "source": root["source"], "scan_status": status.get("scan_status", "never_scanned"),
+                "covered_by": status.get("covered_by"),
                 "scan_started_at": status.get("scan_started_at"),
                 "scan_completed_at": status.get("scan_completed_at"),
                 "last_updated_at": status.get("last_updated_at"),

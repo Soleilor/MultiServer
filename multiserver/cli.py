@@ -1815,17 +1815,15 @@ def main():
             for root in roots:
                 file_index.register_root(root["node_id"], root["root_path"])
             if args.index_command == "status":
-                statuses = {
-                    (item["node_id"], item["root_path"]): item
-                    for item in file_index.roots(node_id=args.node_id)
-                }
-                result = [
-                    dict(root, **{
-                        key: statuses.get((root["node_id"], root["root_path"]), {}).get(key)
-                        for key in ("scan_status", "scan_started_at", "scan_completed_at", "last_updated_at", "indexed_entries", "scan_error")
-                    })
-                    for root in roots if args.node_id is None or root["node_id"] == args.node_id
-                ]
+                result = []
+                for root in roots:
+                    if args.node_id is not None and root["node_id"] != args.node_id:
+                        continue
+                    status = file_index.effective_root_status(root["node_id"], root["root_path"]) or {}
+                    result.append(dict(root, **{
+                        key: status.get(key)
+                        for key in ("scan_status", "scan_started_at", "scan_completed_at", "last_updated_at", "indexed_entries", "scan_error", "covered_by")
+                    }))
             elif args.index_command == "scan":
                 result = scan_configured_roots(
                     file_index, config, node_id=args.node_id, root_path=args.root,

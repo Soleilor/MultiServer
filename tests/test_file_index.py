@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 from multiserver.endpoint import walk_tree_batches
-from multiserver.file_index import FileIndex
+from multiserver.file_index import FileIndex, _collapse_nested_roots
 from multiserver.file_requirements import resolve_file_requirements
 
 
@@ -45,6 +45,26 @@ class FileIndexTests(unittest.TestCase):
         self.index.finish_scan("37", root, scan_id, False, error="permission denied")
         self.assertEqual(self.index.search(node_id="37")["total"], 1)
         self.assertEqual(self.index.root_status("37", root)["scan_status"], "partial")
+
+    def test_full_refresh_collapses_nested_roots_but_keeps_exact_roots_available(self):
+        roots = [
+            {"node_id": "37", "root_path": "/home/Liq"},
+            {"node_id": "37", "root_path": "/home/Liq/archive"},
+            {"node_id": "43", "root_path": "/home/Liq"},
+        ]
+        self.assertEqual(
+            _collapse_nested_roots(roots), [roots[0], roots[2]],
+        )
+
+    def test_nested_root_reports_covering_scan_status(self):
+        parent = "/home/Liq"
+        child = "/home/Liq/archive"
+        self.index.register_root("37", child)
+        scan_id = self.index.begin_scan("37", parent)
+        self.index.finish_scan("37", parent, scan_id, True)
+        status = self.index.effective_root_status("37", child)
+        self.assertEqual(status["scan_status"], "complete")
+        self.assertEqual(status["covered_by"], parent)
 
     def test_task_update_during_scan_survives_scan_pruning(self):
         root = "/data"

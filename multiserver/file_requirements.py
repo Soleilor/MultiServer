@@ -61,7 +61,12 @@ def resolve_file_requirements(spec, index, config):
         if not matches:
             roots = index.roots(node_id=node_id)
             state = "; ".join(
-                "{} {}".format(root["node_id"], root["scan_status"])
+                "{} {}".format(
+                    root["node_id"],
+                    (index.effective_root_status(root["node_id"], root["root_path"]) or {}).get(
+                        "scan_status", "never_scanned",
+                    ),
+                )
                 for root in roots
             ) or "no file-index roots are configured"
             raise ValueError(

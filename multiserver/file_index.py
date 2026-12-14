@@ -290,6 +290,26 @@ class FileIndex:
             ).fetchone()
         return dict(row) if row else None
 
+    def effective_root_status(self, node_id, root_path):
+        """Return the exact root status or the closest indexed ancestor covering it."""
+        node_id = _text(node_id, "node_id")
+        root = _root(root_path)
+        exact = self.root_status(node_id, root)
+        if exact is not None and exact["scan_status"] != "never_scanned":
+            return exact
+        ancestors = [
+            item for item in self.roots(node_id=node_id)
+            if _within(root, item["root_path"])
+            and item["root_path"] != root
+            and item["scan_status"] != "never_scanned"
+        ]
+        if ancestors:
+            covering = max(ancestors, key=lambda item: len(item["root_path"]))
+            result = dict(covering)
+            result["covered_by"] = covering["root_path"]
+            return result
+        return exact
+
 
 _UPSERT_SCAN = """INSERT INTO indexed_paths(
     node_id,path,root_path,name,kind,size_bytes,mtime_ns,mode,present,source,scan_id,indexed_at
@@ -464,6 +484,22 @@ def scan_root(index, node_id, root_path, host=None, password=None, timeout=86400
         raise
 
 
+
+def _collapse_nested_roots(roots):
+    """Keep one widest scan root per node when configured roots overlap."""
+    selected = []
+    for root in sorted(roots, key=lambda item: (
+        item["node_id"], len(PurePosixPath(item["root_path"]).parts), item["root_path"],
+    )):
+        covered = any(
+            existing["node_id"] == root["node_id"]
+            and _within(root["root_path"], existing["root_path"])
+            for existing in selected
+        )
+        if not covered:
+            selected.append(root)
+    return selected
+
 def _add_batch(index, node_id, root, scan_id, entries):
     return index.add_scan_batch(node_id, root, scan_id, entries)
 
@@ -586,6 +622,8 @@ def scan_configured_roots(index, config, node_id=None, root_path=None, password=
     if root_path is not None:
         normalized_root = _root(root_path)
         configured = [root for root in configured if root["root_path"] == normalized_root]
+    else:
+        configured = _collapse_nested_roots(configured)
     if not configured:
         raise ValueError("No configured file-index roots match this request")
 
