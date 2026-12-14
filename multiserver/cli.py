@@ -868,7 +868,7 @@ def diagnose_gpu_oom(config, queue, job, password=None):
         utilization_limit=config.get("scheduler", {}).get("max_shared_gpu_utilization_percent", 50),
     )
 
-def refresh_job(config, queue, job, password=None):
+def refresh_job(config, queue, job, password=None, force_archive_retry=False):
     if job["state"] == "running":
         if job.get("execution_backend") == "weft":
             remote = WeftBackend(config, password=password).status(job["backend_job_id"])
@@ -910,7 +910,18 @@ def refresh_job(config, queue, job, password=None):
                 job["remote"] = remote
                 return job
     if job["state"] == "succeeded" and job["spec"].get("outputs"):
-        if job.get("artifact_archive_status") != "uploaded":
+        archive_status = job.get("artifact_archive_status")
+        retry_seconds = config.get("artifact_archive_retry_seconds", 300)
+        if (not isinstance(retry_seconds, int) or isinstance(retry_seconds, bool)
+                or retry_seconds < 1):
+            raise ValueError("artifact_archive_retry_seconds must be a positive integer")
+        archive_age = time.time() - float(job.get("artifact_archive_updated_at") or 0)
+        archive_retry_ready = (
+            archive_status in (None, "pending", "not_requested")
+            or (archive_status == "failed" and archive_age >= retry_seconds)
+            or (archive_status == "uploading" and archive_age >= max(900, retry_seconds))
+        )
+        if force_archive_retry or (archive_status != "uploaded" and archive_retry_ready):
             try:
                 claimed = queue.claim_artifact_archive(job["job_id"])
                 if claimed:

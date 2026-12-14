@@ -389,7 +389,7 @@ class Gateway:
                     raise ValueError("Only successfully completed experiments can be archived")
                 if not job["spec"].get("outputs"):
                     raise ValueError("Experiment has no declared outputs to archive")
-                return refresh_job(self.config, self.jobs, job, password=self.password)
+                return refresh_job(self.config, self.jobs, job, password=self.password, force_archive_retry=True)
             return publish(
                 self.config, arguments["run_id"], Path(arguments["source"]),
                 {"metadata": arguments.get("metadata", {}), "outputs": arguments["outputs"]},

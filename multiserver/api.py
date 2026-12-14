@@ -592,7 +592,7 @@ def create_app(config_path=None, queue=None):
             raise HTTPException(status_code=409, detail="Only successfully completed experiments can be archived")
         if not job["spec"].get("outputs"):
             raise HTTPException(status_code=409, detail="Experiment has no declared outputs to archive")
-        return refresh_job(config, job_queue, job, password=ssh_password)
+        return refresh_job(config, job_queue, job, password=ssh_password, force_archive_retry=True)
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id):
