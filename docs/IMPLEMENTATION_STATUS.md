@@ -1,11 +1,19 @@
 # ResearchHub implementation status
 
-Updated: 2026-12-14 (Asia/Shanghai)
+Updated: 2026-12-15 (Asia/Shanghai)
 Repository: `Soleilor/MultiServer`, branch `codex/multiserver-v0`
 
-## Current state
+## Current runtime status (2026-12-15)
 
-Commit `7aa67de` is deployed on node 45. The API health endpoint returns `ok`, the scheduler is running, and the queue has no queued or running jobs. On node 43, the three previously failing terminal source-cache cleanup records show `cleaned`; their task-specific cache directories are absent, and `lsof` and `fuser` each have zero processes. Job `1ff13fa2-bd8f-402a-adcc-3f117807343e` had a task command/output-directory mismatch. Its four outputs, including the 399,753,359-byte checkpoint, were recovered from `/tmp/v43_neighborhood_local16_r3`, archived and verified on node 37 under run `job-1ff13fa2-bd8f-402a-adcc-3f117807343e-path-recovery`, and removed from node 43 with a cleanup receipt. The original task now reports archive `uploaded` and cleanup `cleaned`. The only unresolved node 43 archive follow-up is job `aa31bf92-f8c7-4ea0-9e09-2b274fd6005f`, whose declared `preflight/audit.json` is absent. Its other seven outputs are verified in supplemental run `job-aa31bf92-f8c7-4ea0-9e09-2b274fd6005f-recovered` on node 37. The original archive retry is currently marked `uploading`.
+At the user's request, the MultiServer API and scheduler on node 45 were stopped. The persisted queue had no queued, running, starting or cancelling jobs at shutdown. Port `8766` is no longer listening and the API health endpoint is unavailable by design. MLflow and Mihomo remain running in their separate tmux sessions. Do not treat the earlier December 14 deployment notes below as the current service state.
+
+The `lsof` scan process previously started on node 43 has exited, and a later process check found no remaining `lsof -nP` scan. A separate eight-GPU `diffusion_train.py` run was still active at 00:13 on December 15. It was not present in the MultiServer active queue and was left untouched.
+
+Live production verification is paused while the control plane is stopped. Remaining items include the missing declared `preflight/audit.json` for job `aa31bf92-f8c7-4ea0-9e09-2b274fd6005f` (its other seven outputs were archived and verified), a production Weft cleanup receipt, and a production path-only task submission. The archive retry backoff fix is deployed, but its next live reconciliation cannot be checked until the API and scheduler are running again.
+
+## Verified node 43 cleanup and archive recovery
+
+Commit `1d80325` was deployed on node 45 before the user-requested shutdown. At deployment, the API health endpoint returned `ok` and the scheduler started successfully. The persisted queue had no queued or running jobs when the control plane was stopped on December 15. On node 43, the three previously failing terminal source-cache cleanup records show `cleaned`; their task-specific cache directories are absent, and `lsof` and `fuser` each have zero processes. Job `1ff13fa2-bd8f-402a-adcc-3f117807343e` had a task command/output-directory mismatch. Its four outputs, including the 399,753,359-byte checkpoint, were recovered from `/tmp/v43_neighborhood_local16_r3`, archived and verified on node 37 under run `job-1ff13fa2-bd8f-402a-adcc-3f117807343e-path-recovery`, and removed from node 43 with a cleanup receipt. The original task now reports archive `uploaded` and cleanup `cleaned`. The only unresolved node 43 archive follow-up is job `aa31bf92-f8c7-4ea0-9e09-2b274fd6005f`, whose declared `preflight/audit.json` is absent. Its other seven outputs are verified in supplemental run `job-aa31bf92-f8c7-4ea0-9e09-2b274fd6005f-recovered` on node 37. On December 15, the original archive retry failed with `Declared output does not exist: v43_runs/e04-l1-pool-v1/preflight/audit.json`. The retry backoff fix now prevents repeated automatic archive attempts while that declared file remains absent.
 
 The per-server file index is restricted to 30 explicitly configured FRB roots on nodes 36, 37, 39, 43, 45, 213 and bed0. All 30 scans completed. The central index contains 952,528 path-metadata rows and no entries outside those configured roots. Previous broad-root metadata was removed from the active index after saving `/home/Liq/.local/share/multiserver/jobs.sqlite3.before-frb-index-20261214` on node 45. No server files were deleted. Node 198 has no FRB root configured because the existing inventory contained no FRB-named path there.
 
