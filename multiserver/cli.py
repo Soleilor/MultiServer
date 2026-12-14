@@ -1324,6 +1324,9 @@ def parser():
     pin = asset_commands.add_parser("pin", help="protect an asset from retention cleanup")
     pin.add_argument("asset_id")
     pin.add_argument("--unpin", action="store_true")
+    asset_fetch = asset_commands.add_parser("fetch", help="download and verify a registered asset")
+    asset_fetch.add_argument("asset_id")
+    asset_fetch.add_argument("--cache", type=Path, required=True)
     projects = commands.add_parser("projects", help="list research projects")
     project_commands = projects.add_subparsers(dest="projects_command", required=True)
     project_commands.add_parser("list", help="list registered projects, jobs and assets")
@@ -1364,6 +1367,10 @@ def parser():
     archive.add_argument("spec", type=Path)
     check = commands.add_parser("verify", help="recheck a published archive")
     check.add_argument("run_id")
+    archive_commands = commands.add_parser("archive", help="inspect published experiment archives")
+    archive_subcommands = archive_commands.add_subparsers(dest="archive_command", required=True)
+    archive_verify = archive_subcommands.add_parser("verify", help="recheck a published archive")
+    archive_verify.add_argument("run_id")
     return cli
 
 
@@ -1436,8 +1443,10 @@ def main():
                     query=args.query, asset_type=args.type, project_id=args.project,
                     pinned=args.pinned, limit=args.limit,
                 )
-            else:
+            elif args.assets_command == "pin":
                 result = registry.pin(args.asset_id, pinned=not args.unpin)
+            else:
+                result = fetch(config, args.asset_id, args.cache, password=password, registry=registry)
         elif args.command == "jobs":
             if args.jobs_command == "submit":
                 spec = yaml.safe_load(args.spec.read_text())
@@ -1530,12 +1539,12 @@ def main():
                 result = cluster_status(config, password=password)
         elif args.command == "audit":
             result = audit(config, password=password)
-        elif args.command == "fetch":
+        elif args.command == "fetch" or (args.command == "assets" and args.assets_command == "fetch"):
             result = fetch(config, args.asset_id, args.cache, password=password, registry=registry)
         elif args.command == "publish":
             lock_dir = Path.home() / ".cache" / "multiserver" / "locks"
             result = publish(config, args.run_id, args.source, json.loads(args.spec.read_text()), lock_dir, password=password)
-        else:
+        elif args.command == "verify" or (args.command == "archive" and args.archive_command == "verify"):
             archive = config["storage"]
             result = call_endpoint(
                 archive.get("ssh_host"), "verify", password=password,

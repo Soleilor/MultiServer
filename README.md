@@ -211,8 +211,11 @@ cleanup_paths:
 
 ```bash
 "$MS" --config "$CFG" publish project-run-001 /absolute/path/to/run /absolute/path/to/run.json
-"$MS" --config "$CFG" verify project-run-001
+"$MS" --config "$CFG" archive verify project-run-001
+"$MS" --config "$CFG" assets fetch dataset-v1 --cache "$HOME/.cache/multiserver/assets"
 ```
+
+`archive verify` 和 `assets fetch` 是规格中的分组命令。兼容旧脚本的顶层形式 `verify RUN_ID` 和 `fetch ASSET_ID --cache DIR` 仍然可用。
 
 为每次实验使用全局唯一的 run ID。发布端按清单把文件写入存储端暂存目录，逐个核对 SHA-256 后原子发布到 `runs/<run-id>/`。同一计算节点上重新执行相同的发布命令即可复用暂存文件。已发布的相同清单可以重复验证，冲突清单会报错。如果进程被强制终止并留下本机锁目录，确认该 run 已无发布进程后可用 `rmdir` 移除空锁目录，再重试。归档成功后，可将权重路径及 `verify` 返回的校验值登记为资产，供以后按版本拉取。
 
