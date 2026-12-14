@@ -1,10 +1,10 @@
 # MultiServer on node 45
 
-Latest deployed code: December 14, 2026, commit `88c91bc`.
+Latest deployed code: December 14, 2026, commit `34fe1ec`.
 
 ## Current deployment
 
-The editable checkout at `/home/Liq/.local/share/multiserver/source` is clean at `88c91bc` on `codex/multiserver-v0`. The Python environment imports the package from that checkout. Before the December 14 placement-preflight update, affected API, CLI, MCP, queue and Dashboard files were backed up at `~/.local/share/multiserver/backups/pre-placement-preflight-20261214/`. Earlier snapshots are retained at `~/.local/share/multiserver/backups/source-pre-c563d6f-20261214/source` and `~/.local/share/multiserver/backups/source-pre-319e93a-20261214/source`. No dependencies changed.
+The editable checkout at `/home/Liq/.local/share/multiserver/source` is clean at `34fe1ec` on `codex/multiserver-v0`. The Python environment imports the package from that checkout. Before the December 14 placement-preflight update, affected API, CLI, MCP, queue and Dashboard files were backed up at `~/.local/share/multiserver/backups/pre-placement-preflight-20261214/`. Earlier snapshots are retained at `~/.local/share/multiserver/backups/source-pre-c563d6f-20261214/source` and `~/.local/share/multiserver/backups/source-pre-319e93a-20261214/source`. No dependencies changed.
 
 On December 14, 2026, the Dashboard/API and scheduler updates were deployed while the queue had no queued or running jobs. The initial scheduler launch exposed a SQL binding-count error in cleanup retry selection. Commit `319e93a` corrected it, and the scheduler process remained alive on a subsequent check. API health returned `ok`; all eight configured nodes (198, 213, 36, 37, 39, 43, 45 and bed0) reported online. `/api/jobs?limit=1000` returned HTTP 200 in about 0.11 seconds. The cluster endpoint returns the latest cached telemetry immediately and refreshes node telemetry in the background. The live queue contains 93 cancelled, 61 failed and 145 succeeded records, with no queued or running tasks.
 
@@ -12,7 +12,7 @@ The Dashboard job-list routes now read SQLite without performing remote reconcil
 
 ## Remaining workflow gaps
 
-The deployed node 45 version resolves and stages exact data paths, but still requires the code repository to exist on the selected worker. A local implementation of `source_workspace` now stages a clean pinned Git commit across workers. It remains undeployed pending tests, documentation archival on node 37, a fresh production queue check and an isolated live smoke task.
+Commit `34fe1ec` adds `source_workspace` staging through REST, MCP, CLI and the Dashboard. An isolated task from a temporary Git repository on node 37 ran on node 45, observed its pinned commit, archived a declared result with a verified SHA-256, and removed the worker cache. The source directory was confirmed present before its temporary fixture was removed after the run. Node 45's Node.js runtime is too old for the Dashboard script's existing syntax, so JavaScript syntax was checked locally. The live page and API health endpoint were verified after restart.
 
 The archive failover implementation is deployed in code, but the private node 45 configuration currently has only the primary `storage.root` and no `fallbacks`. Publication failover to the node 37 archive is therefore not enabled. The existing archive root and asset locations remain unchanged.
 
@@ -365,4 +365,10 @@ Commit `07c9150` was deployed to node 45. API and scheduler sessions restarted w
 
 The local source now returns a placement report on REST, direct MCP, CLI and parameter-sweep submissions. It rejects a request when the latest known online nodes cannot satisfy its fixed GPU count or model, node restriction, required environment, CPU total, memory total, or input-asset locality. Offline or stale nodes remain `unverified` so transient reachability does not produce a false rejection. Current GPU utilization, task reservations, CPU load, available memory and scratch space are reported as temporary wait reasons. The Dashboard job list reads the cached cluster snapshot and reservation table, then displays a summary and expandable per-node reasons. It does not perform remote reconciliation or add a per-node SSH probe to refresh the queue.
 
-The update was syntax-checked locally on December 14, 2026. The Python test suite was not run. Commit `88c91bc` was deployed to node 45 after confirming the queue had no queued or running tasks. Only the API tmux pane was restarted; scheduler PID `747975` remained running. All eight enabled nodes reported online. API health returned `ok`; `/api/jobs?limit=1000` returned 299 records in about 0.27 seconds. A non-mutating submission with an impossible 1,000-GPU requirement returned HTTP 422 with `placement_impossible`, and queue counts were unchanged. The Dashboard serves the updated JavaScript. A queue containing an actually waiting task was not present, so the live rendered wait-reason state has not been observed. Source-workspace location and staging remain unimplemented.
+The update was syntax-checked locally on December 14, 2026. The Python test suite was not run. Commit `88c91bc` was deployed to node 45 after confirming the queue had no queued or running tasks. Only the API tmux pane was restarted; scheduler PID `747975` remained running. All eight enabled nodes reported online. API health returned `ok`; `/api/jobs?limit=1000` returned 299 records in about 0.27 seconds. A non-mutating submission with an impossible 1,000-GPU requirement returned HTTP 422 with `placement_impossible`, and queue counts were unchanged. The Dashboard serves the updated JavaScript. A queue containing an actually waiting task was not present, so the live rendered wait-reason state has not been observed. At that rollout, source-workspace location and staging were not yet implemented.
+
+## Pinned source-workspace staging — December 14, 2026
+
+Commit `34fe1ec` is deployed in `/home/Liq/.local/share/multiserver/source`. Before updating the checkout, the previous source tree was copied to `~/.local/share/multiserver/backups/source-pre-34fe1ec-20261214`. The production queue had no queued or running tasks at the restart check. API health returned `ok` after API and scheduler restart.
+
+The live smoke task `c80fe28c-c6ea-4fb9-a2c0-857c6675436b` staged a clean pinned commit from node 37 onto node 45, ran the code, archived the declared output as a verified asset and cleaned the worker cache. The first REST placement result was `unverified` because the telemetry cache was cold immediately after restart. The scheduler launched the task after refreshing telemetry.
