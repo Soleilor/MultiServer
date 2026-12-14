@@ -310,6 +310,29 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(rejected.status_code, 422)
             self.assertEqual(self.queue.list(state="queued", limit=10)[0]["spec"]["name"], "path-input-job")
 
+    def test_path_only_job_submission_resolves_source_server_automatically(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            registered = self.client.post("/api/cluster/nodes", json={
+                "node_id": "source-node", "ssh_host": "source-host",
+                "audit_paths": [str(root)], "asset_source_roots": [str(root)],
+            })
+            self.assertEqual(registered.status_code, 201, registered.text)
+            with patch("multiserver.cli.call_endpoint", return_value={
+                "kind": "file", "path": str(root / "events.h5"),
+            }) as source_probe:
+                response = self.client.post("/api/jobs", json={
+                    "name": "path-only-job", "command": ["python", "train.py"],
+                    "working_directory": "/tmp",
+                    "source_inputs": [str(root / "events.h5")],
+                })
+            source_probe.assert_called_once()
+            self.assertEqual(response.status_code, 201, response.text)
+            self.assertEqual(response.json()["spec"]["source_inputs"], [{
+                "name": "events.h5", "node_id": "source-node",
+                "path": str(root / "events.h5"),
+            }])
+
     def test_job_submission_accepts_safe_output_allowlist(self):
         response = self.client.post("/api/jobs", json={
             "name": "archive-job", "command": ["python", "run.py"],

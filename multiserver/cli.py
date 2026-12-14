@@ -36,7 +36,7 @@ from .node_registry import NodeRegistry
 from .oom import analyze_gpu_oom
 from .credentials import password_for_node
 from .input_requirements import resolve_job_inputs
-from .source_inputs import validate_source_inputs
+from .source_inputs import resolve_source_inputs
 
 
 ENDPOINT_SOURCE = Path(__file__).with_name("endpoint.py")
@@ -1466,11 +1466,11 @@ def main():
         elif args.command == "jobs":
             if args.jobs_command == "submit":
                 spec = yaml.safe_load(args.spec.read_text())
-                spec = validate_source_inputs(resolve_job_inputs(spec, registry), config)
+                spec = resolve_source_inputs(resolve_job_inputs(spec, registry), config, password=password)
                 result = queue.submit(spec)
             elif args.jobs_command == "sweep":
                 spec = yaml.safe_load(args.spec.read_text())
-                spec = validate_source_inputs(resolve_job_inputs(spec, registry), config)
+                spec = resolve_source_inputs(resolve_job_inputs(spec, registry), config, password=password)
                 sweep_id, specifications = expand_parameter_sweep(spec)
                 jobs = queue.submit_many(specifications)
                 result = {"sweep_id": sweep_id, "job_count": len(jobs), "jobs": jobs}

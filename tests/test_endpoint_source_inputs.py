@@ -2,7 +2,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from multiserver.endpoint import cleanup_source_cache, inspect_source_input, prepare_source_cache
+from unittest.mock import patch
+
+from multiserver.endpoint import cleanup_source_cache, inspect_source_input, prepare_source_cache, resolve_source_path
 
 
 class EndpointSourceInputTests(unittest.TestCase):
@@ -23,6 +25,18 @@ class EndpointSourceInputTests(unittest.TestCase):
             (folder / "linked").symlink_to(root / "outside")
             with self.assertRaisesRegex(ValueError, "symlink"):
                 inspect_source_input({"path": str(folder), "allowed_roots": [str(root)]})
+
+    def test_path_resolution_checks_exact_directory_without_walking_contents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            source = root / "dataset"
+            source.mkdir()
+            (source / "large-file.bin").write_bytes(b"payload")
+            with patch("multiserver.endpoint.os.walk", side_effect=AssertionError("must not walk")):
+                result = resolve_source_path({
+                    "path": str(source), "allowed_roots": [str(root)],
+                })
+            self.assertEqual(result, {"kind": "directory", "path": str(source)})
 
     def test_job_input_cache_is_scoped_to_job_and_removed_only_afterward(self):
         with tempfile.TemporaryDirectory() as directory:

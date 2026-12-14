@@ -3,7 +3,7 @@
 import json
 import os
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -19,7 +19,7 @@ from .lifecycle import CleanupManager
 from .projects import ProjectRegistry, list_projects
 from .sweeps import expand_parameter_sweep, sweep_status
 from .node_registry import ActiveNodeJobsError, NodeAlreadyExistsError, NodeRegistry
-from .source_inputs import validate_source_inputs
+from .source_inputs import resolve_source_inputs
 
 
 class JobSubmission(BaseModel):
@@ -37,7 +37,7 @@ class JobSubmission(BaseModel):
     parameters: dict = Field(default_factory=dict)
     inputs: list[str] = Field(default_factory=list)
     input_requirements: list[dict] = Field(default_factory=list)
-    source_inputs: list[dict] = Field(default_factory=list)
+    source_inputs: list[Any] = Field(default_factory=list)
     outputs: list[str] = Field(default_factory=list)
     cleanup_paths: list[str] = Field(default_factory=list)
     depends_on: list[str] = Field(default_factory=list)
@@ -339,7 +339,7 @@ def create_app(config_path=None, queue=None):
         values = submission.model_dump() if hasattr(submission, "model_dump") else submission.dict()
         try:
             values = resolve_job_inputs(values, registry)
-            values = validate_source_inputs(values, config)
+            values = resolve_source_inputs(values, config, password=ssh_password)
             return job_queue.submit(values)
         except InputResolutionError as exc:
             raise HTTPException(status_code=422, detail=exc.payload)
@@ -358,7 +358,7 @@ def create_app(config_path=None, queue=None):
         values = submission.model_dump() if hasattr(submission, "model_dump") else submission.dict()
         try:
             values = resolve_job_inputs(values, registry)
-            values = validate_source_inputs(values, config)
+            values = resolve_source_inputs(values, config, password=ssh_password)
             sweep_id, specifications = expand_parameter_sweep(values)
             jobs = job_queue.submit_many(specifications)
             return {"sweep_id": sweep_id, "job_count": len(jobs), "jobs": jobs}

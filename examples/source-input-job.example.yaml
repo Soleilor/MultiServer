@@ -2,9 +2,7 @@ name: train-from-server-path
 command: [python, train.py]
 working_directory: /home/Liq/Code/example-project
 source_inputs:
-  - name: events
-    node_id: "37"
-    path: /home/Liq/Code/ResearchHub-archive/FRB/events-v4.h5
+  - /home/Liq/Code/ResearchHub-archive/FRB/events-v4.h5
 resources:
   gpu_count: 1
   cpu_count: 4

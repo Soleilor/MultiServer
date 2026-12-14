@@ -1072,6 +1072,32 @@ def inspect_output_directory(root, directory):
 
 
 
+def resolve_source_path(data):
+    """Check one exact source path without recursively scanning its contents."""
+    source = Path(data["path"]).expanduser()
+    if not source.is_absolute() or ".." in source.parts:
+        raise ValueError("Input source must be an absolute normalized path")
+    roots = [Path(root).expanduser().resolve(strict=True) for root in data.get("allowed_roots", [])]
+    if not roots:
+        raise ValueError("Input source has no configured allowed roots")
+    cursor = Path(source.anchor)
+    for part in source.parts[1:]:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError("Input source contains a symbolic link: " + str(cursor))
+    resolved = source.resolve(strict=True)
+    if not any(resolved == root or root in resolved.parents for root in roots):
+        raise ValueError("Input source is outside configured asset_source_roots")
+    info = resolved.lstat()
+    if stat.S_ISREG(info.st_mode):
+        kind = "file"
+    elif stat.S_ISDIR(info.st_mode):
+        kind = "directory"
+    else:
+        raise ValueError("Input source must be a regular file or directory")
+    return {"kind": kind, "path": str(resolved)}
+
+
 def inspect_source_input(data):
     source = Path(data["path"]).expanduser()
     if not source.is_absolute() or ".." in source.parts:
@@ -1442,6 +1468,8 @@ def dispatch(operation, data):
         return inspect_job_output(data)
     if operation == "inspect_source_input":
         return inspect_source_input(data)
+    if operation == "resolve_source_path":
+        return resolve_source_path(data)
     if operation == "prepare_source_cache":
         return prepare_source_cache(data)
     if operation == "cleanup_source_cache":
