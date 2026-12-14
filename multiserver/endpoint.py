@@ -1752,7 +1752,13 @@ def _ensure_cache_file_closed(path):
             raise ValueError("could not verify active cache file handles")
         return
     if fuser:
-        result = subprocess.run([fuser, "-s", str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            result = subprocess.run(
+                [fuser, "-s", str(path)], stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError("timed out while verifying active cache file handles") from None
         if result.returncode == 0:
             raise ValueError("cache file is open by a process")
         if result.returncode != 1:

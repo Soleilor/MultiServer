@@ -938,7 +938,12 @@ class CleanupManager:
                 raise ValueError("could not verify active file handles")
             return
         if fuser:
-            result = subprocess.run([fuser, "-s", str(path)], capture_output=True)
+            try:
+                result = subprocess.run(
+                    [fuser, "-s", str(path)], capture_output=True, timeout=5,
+                )
+            except subprocess.TimeoutExpired:
+                raise ValueError("timed out while verifying active file handles") from None
             if result.returncode == 0:
                 raise ValueError("file is open by a process")
             if result.returncode != 1:
