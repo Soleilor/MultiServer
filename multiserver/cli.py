@@ -758,7 +758,11 @@ def refresh_job(config, queue, job, password=None):
         try:
             manifest = cleanup_manifest
             node = node_for_job(config, job)
-            roots = [Path(root).expanduser().resolve(strict=True) for root in node.get("managed_temporary_roots", [])]
+            roots = [
+                Path(os.path.abspath(str(Path(root).expanduser())))
+                for root in node.get("managed_temporary_roots", [])
+                if Path(root).expanduser().is_absolute()
+            ]
             if not roots:
                 raise ValueError("assigned node has no managed_temporary_roots configured")
             if job.get("execution_backend") == "weft" and not manifest:

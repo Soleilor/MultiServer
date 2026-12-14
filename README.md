@@ -151,16 +151,27 @@ outputs: [metrics.json, checkpoint.pt]
 
 `input_requirements` lets the submitter name registered files without first searching the asset catalog. At submission, MultiServer matches each selector against registered asset metadata and resolves it to an asset ID. A selector must identify exactly one asset marked `verified`; a missing, unverified or ambiguous match rejects the whole submission before any job is queued and returns candidate records where available. Selectors support `filename`, `sha256`, `asset_type`, `project_id`, `experiment_id`, `dataset_version` and `git_revision`; include enough fields to identify the intended version. This reads the catalog and does not crawl server filesystems. Existing explicit `inputs` asset IDs remain supported. The resolved asset IDs and provenance are stored with the job, then the scheduler uses the registered locations and worker cache to fetch the files.
 
-For a file or directory that is not registered in the asset catalog, declare its exact server location instead of arranging a copy in advance:
+For a file or directory that is not registered in the asset catalog, give Codex the server ID and exact absolute path in `source_inputs`. Codex can submit that task directly; it does not need to manually copy or stage the input:
 
 ```yaml
+name: frb-evaluation
+project: frb-v42
+required_environment: frb-py310-cuda12
+working_directory: /home/Liq/Code/FRB信号检测
+command: [python, train.py]
 source_inputs:
   - name: events
     node_id: "37"
     path: /home/Liq/Code/ResearchHub-archive/FRB/events-v4.h5
+outputs: [metrics.json, checkpoint.pt]
+resources:
+  gpu_count: 1
+  cpu_count: 4
 ```
 
-The source node must list the path's parent tree in `asset_source_roots`. This checks only the declared path and its contents for safe transfer. It does not search other server directories. The scheduler stages the source over the selected worker's configured SSH host, including when the task is dispatched by Weft, without writing the payload to the Codex workstation or control server disk. Programs read the resulting name-to-path JSON map from `MULTISERVER_INPUTS_JSON`. The original stays in place. After the worker reaches a terminal state, MultiServer removes only that job's staged cache directory and records a cleanup receipt. Failed cleanup is retried by scheduler reconciliation. The selected worker must expose an SSH host for staging, and its Weft execution must use the same worker filesystem. Declared `outputs` continue through the verified central archive flow.
+The command should normally load `MULTISERVER_INPUTS_JSON` in its code and read the path mapped by the input name. For example, Python can use `json.loads(os.environ["MULTISERVER_INPUTS_JSON"])["events"]`. The source node must list the path's parent tree in `asset_source_roots`. MultiServer validates the declared path, then stages it directly from the source server to the selected worker over SSH, without storing the input payload on the Codex workstation or controller disk. If the selected worker already hosts the input, the scheduler passes its original path in place. Otherwise, it creates a job-specific cache copy, records a cleanup receipt, and removes that copy after the job reaches a terminal state. Failed cleanup is retried by scheduler reconciliation. Source files remain intact. After successful execution, declared `outputs` are transferred to the central archive and registered. Worker output cleanup follows the existing archive-before-delete rules. The selected worker must expose an SSH host for staging, and its Weft execution must use the same worker filesystem.
+
+When the source is already registered, prefer `input_requirements` with enough metadata to identify one verified asset. Use `source_inputs` when Codex knows the exact server and path or the file has not yet been registered. In either case, Codex only declares the data location and task; MultiServer handles worker placement, temporary input copies, result archival and eligible cleanup.
 
 通过 `jobs run-next` 为一个可行任务预留资源并启动远程 worker。Worker 在服务器用户态独立运行，日志和状态保存在节点的 `worker_state_dir`，默认位于 `~/.local/state/multiserver/jobs`。用 `jobs status` 轮询状态、`jobs logs` 读取日志、`jobs cancel` 显式发送终止信号。
 参数扫描使用独立 YAML 文件和 `parameters` 网格。命令参数及环境变量中以 `${parameter_name}` 引用扫描值。扫描最多展开 1000 个组合，并在一个 SQLite 事务中全部提交或全部回滚。每个任务保留共同的 `sweep_id`、组合序号和参数值，可从 API、MCP 或队列记录追踪。
