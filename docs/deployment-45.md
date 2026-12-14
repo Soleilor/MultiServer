@@ -1,27 +1,30 @@
 # MultiServer on node 45
 
-Latest deployment record: December 14, 2026, commit `115ac40`. Historical dated entries below describe earlier snapshots and should be read as rollout history.
+Latest deployed code: December 14, 2026, commit `9f3fa21`.
 
-- The node 45 source checkout was updated directly from `origin/codex/multiserver-v0` through the existing Mihomo proxy. Before updating, the full editable tree was copied to `~/.local/share/multiserver/backups/source-pre-115ac40-20261214-133937/source`; prior worktree changes were retained in Git stash `pre-deploy-115ac40-20261214-133937`.
-- The production queue had 125 terminal jobs and no queued, running or archive-followup tasks before deployment. Only the API and scheduler tmux sessions were restarted. Mihomo and MLflow remained running.
-- After startup, `/api/health` returned `ok`; `/api/cluster` reported 36, 37, 39, 43, 45, 198, 213 and bed0 online. The task queue remained terminal-only with no archive follow-ups. OpenAPI exposes `input_requirements` and asset dependency lineage. Dashboard JavaScript and CSS are served from `/dashboard/app.js` and `/dashboard/style.css`.
-- The editable package compiled and the new input-requirements, OOM and MLflow modules imported from the deployed source tree. No dependencies were changed during installation.
-- `/home/Liq/MultiServer-archive` is mode `0755`, allowing other accounts to read published files. Its `.staging` directory is mode `0700` and remains private to `liq` while uploads are incomplete. No permissions were changed in this deployment.
+## Current deployment
 
-Deployment snapshot: 2026-12-14.
+The editable checkout at `/home/Liq/.local/share/multiserver/source` is clean at `9f3fa21`. Before rollout, copies of the prior tree are stored under `~/.local/share/multiserver/backups/source-pre-b3daec2-20261214/source` and `~/.local/share/multiserver/backups/source-pre-9f3fa21-20261214/source`. The Python environment imports the package from the editable checkout. No dependencies changed.
 
+The API health endpoint returned `ok`. Live OpenAPI shows `source_inputs` as a union of an absolute string path or a structured object with required `path` and optional `name` and `node_id`. The Dashboard serves the path-only example. API, scheduler, Mihomo and MLflow tmux sessions are present. The API was restarted for the schema-only follow-up while the scheduler session remained running.
 
-## Current source parity check
+At the latest queue check, five jobs were queued, zero were running and no source-input cleanup was pending. The scheduler recovery changed the former one-hour cleanup wait to a configurable 60-second timeout and launches feasible queued work before terminal reconciliation. Two older source-cache cleanup records still show SSH timeouts to node 43 after 60 seconds. Their cache removal is unverified. They no longer block scheduling.
+
+The scheduler and API restart preserved queued records. No Worker was running at the pre-restart database check. After recovery the scheduler started queued work; it was not restarted during the later OpenAPI update. No production task was submitted to test automatic path discovery, so verification of that feature currently consists of the 78 passing targeted local tests, live OpenAPI and Dashboard checks, and the earlier isolated live source-staging smoke from node 37 to bed0.
+
+## Earlier deployment record — 115ac40
+
+## Historical source-parity checks before the 9f3fa21 rollout
 
 At 16:43 CST on December 14, 2026, a read-only check on node 45 found the editable MultiServer checkout clean at `07c9150`. The installed `multiserver` package imports from that checkout. A fetch through node 45's existing Mihomo listener confirmed GitHub branch `codex/multiserver-v0` at `87a8b92`, four commits ahead of the deployed checkout. Thus the December 14 deployment record for `115ac40` is historical and included in `07c9150`, while later Dashboard input-path and CLI command updates are not deployed. API health returned `ok`, and API and scheduler tmux sessions were present. The last successful job-list request at 16:39 reported one queued job, no running jobs and no pending archive or cleanup follow-ups. A later full job-list read timed out, so the queue must be rechecked immediately before any deployment. No production files, queue records or service processes were changed during this parity check.
 
 At 16:48 CST, a read-only node 45 SQLite query superseded the earlier queue snapshot: 4 jobs were queued, none were running, and one succeeded task had `mlflow_status=pending` alongside an older failed archive record. The REST filtered job list showed the same four queued IDs. Deployment remains deferred until a fresh queue and follow-up check is fully idle; no job was cancelled or modified.
 
-## Scheduler blocked on SSH cleanup
+## Scheduler stall diagnosed before the 9f3fa21 rollout
 
 At 17:03 CST, a read-only process and database check found the scheduler waiting over 21 minutes for `sshpass` to complete the `cleanup_source_cache` request to node 43. The call corresponds to a failed terminal task whose source-input cleanup remains pending. No experiment Worker was running, four new jobs were queued, and the latest persisted cluster telemetry was from 16:41. Live telemetry and local `_select_node` evaluation showed node 43 met the queued jobs resource constraints at the configured 50% shared-GPU threshold.
 
-The cleanup call explicitly requested a 3600-second SSH timeout, and the scheduler reconciled this terminal cleanup before trying queued jobs. The local fix changes that timeout to a configurable 60 seconds by default and attempts feasible queued work before terminal reconciliation. The separate process-group timeout handling remains as protection against SSH descendants that outlive a normal timeout. Four focused SSH/source-input tests pass. The full local suite passes 282 tests. The scheduler fix is not yet deployed to node 45. The four queued tasks and failed cleanup record were left unchanged.
+The cleanup call explicitly requested a 3600-second SSH timeout, and the scheduler reconciled this terminal cleanup before trying queued jobs. The local fix changes that timeout to a configurable 60 seconds by default and attempts feasible queued work before terminal reconciliation. The separate process-group timeout handling remains as protection against SSH descendants that outlive a normal timeout. Four focused SSH/source-input tests pass. The full local suite passes 282 tests. At that time the scheduler fix had not yet been deployed. The later deployment and current follow-up state are recorded above.
 Deployment snapshot: 2026-12-14. Dated entries below retain their original check dates.
 
 - On 2026-12-13, the clean user-space checkout was fast-forwarded from `c73c9ca` through `6a6e6cf` to `ccb2e47`. The API and scheduler sessions were restarted with no queued or running jobs. Mihomo remained running. The health check passed, the node registry returned six configured servers, and telemetry reported all six online.
