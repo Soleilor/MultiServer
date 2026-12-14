@@ -5,13 +5,13 @@ Repository: `Soleilor/MultiServer`, branch `codex/multiserver-v0`
 
 ## Current state
 
-Commit `9f3fa21` is deployed in the node 45 source checkout. The API health endpoint returned `ok`, and OpenAPI now describes `source_inputs` as either an absolute path string or an object with a path and optional name or node ID. API, scheduler, Mihomo and MLflow tmux sessions are present. The production job database is intact. At the latest check, five jobs were queued and none were running. No source-input cleanup was pending.
+Commit `9f3fa21` is deployed in the node 45 source checkout. The API health endpoint returned `ok`, and OpenAPI now describes `source_inputs` as either an absolute path string or an object with a path and optional name or node ID. API, scheduler, Mihomo and MLflow tmux sessions are present. The production job database is intact. At 17:50 CST, four jobs were queued and two were running. The two `pending` source-input cleanup markers belong to those running jobs. No terminal source-input cleanup was pending.
 
 The scheduler had been blocked on a one-hour SSH cleanup request for a failed node 43 job. The scheduler was updated to use a configurable 60-second cleanup timeout and to try feasible queued work before terminal follow-up operations. It resumed after restart. Two source-cache cleanup records still show SSH timeouts to node 43, so deletion of those two old cache copies is unverified. These failures are recorded and do not hold up queued job launches.
 
 The source tree is backed up on node 45 under `~/.local/share/multiserver/backups/source-pre-b3daec2-20261214/source` and `~/.local/share/multiserver/backups/source-pre-9f3fa21-20261214/source`. The API restart for the OpenAPI schema update did not restart the scheduler. The earlier recovery restarted API and scheduler while the database showed no running jobs; queued records were preserved.
 
-Local validation passed 78 targeted tests covering REST, MCP, CLI path resolution and exact-path endpoint checks. Python compilation, Dashboard JavaScript syntax validation and `git diff --check` passed. The full-suite result from the prior scheduler fix was 282 tests. The path-only submission flow has not yet been exercised by creating a real production job.
+Local validation passed 78 targeted tests covering REST, MCP, CLI path resolution and exact-path endpoint checks. Python compilation, Dashboard JavaScript syntax validation and `git diff --check` passed. The full-suite result from the prior scheduler fix was 282 tests. A read-only live probe through node 45 resolved the archived `README.md` path to node 37 without creating a queue record. The path-only flow has not yet been exercised by creating a real production job.
 
 ## Codex submission workflow
 
