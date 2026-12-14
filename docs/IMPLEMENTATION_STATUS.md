@@ -69,9 +69,11 @@ The scheduler now supports explicit `required_environment` IDs. Node registratio
 
 An earlier December 14 check found asset lineage absent from live OpenAPI while five tasks were queued and two outputs awaited archival. That snapshot predates commit `115ac40` and the deployment above. The current post-deployment check exposes the asset dependency route and found no active tasks or archive follow-ups.
 
+| Per-server file index | Implemented locally, rollout pending | The control database stores metadata-only directory entries for configured `asset_source_roots`, `file_index_roots`, archive roots and optional backup roots. CLI, REST, MCP and Dashboard can list roots, refresh scans and search indexed paths. Task-declared outputs, archive/backup writes and cleanup removals update affected entries incrementally. Complete scans mark unseen old paths absent, while partial scans retain prior records. File selectors resolve matching replicas and recheck exact metadata before staging. Manual changes made outside MultiServer require a root refresh. Local coverage is in `tests/test_file_index.py`; production roots have not yet been registered or scanned. The current node 45 deployment configuration has no independent backup target, so its index contains no separate backup tree unless one is configured. |
+
 ## Documentation archive
 
-Archive every new or updated project document on node 37 after editing it in Git. Run `deploy/archive-docs-to-37.sh <ssh-host-alias>` from the repository root. It creates an independent snapshot at `/home/Liq/Code/ResearchHub-archive/MultiServer/docs/<YYYY-MM-DD>/<HHMMSS>/`, preserves repository-relative paths, and verifies the SHA-256 manifest on node 37. The archive is separate from the FRB data tree and does not imply that historical files have been registered in the ResearchHub artifact registry.
+Batch new and updated project documents and archive them to node 37 once per day. Run `deploy/archive-docs-to-37.sh <ssh-host-alias>` from the repository root. It creates an independent snapshot at `/home/Liq/Code/ResearchHub-archive/MultiServer/docs/<YYYY-MM-DD>/<HHMMSS>/`, preserves repository-relative paths, and verifies the SHA-256 manifest on node 37. The archive is separate from the FRB data tree and does not imply that historical files have been registered in the ResearchHub artifact registry.
 
 ## Current operating constraints
 

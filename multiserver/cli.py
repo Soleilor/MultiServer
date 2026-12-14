@@ -37,9 +37,11 @@ from .oom import analyze_gpu_oom
 from .credentials import password_for_node
 from .archive_storage import storage_targets, target_for_path, choose_target
 from .input_requirements import resolve_job_inputs
-from .source_inputs import resolve_source_inputs
+from .source_inputs import resolve_source_inputs, source_roots_for_node, source_host_for_node_path
 from .placement import live_placement_report
 from .source_workspace import resolve_source_workspace
+from .file_index import FileIndex, configured_index_roots, scan_configured_roots
+from .file_requirements import resolve_file_requirements
 
 
 ENDPOINT_SOURCE = Path(__file__).with_name("endpoint.py")
@@ -197,11 +199,11 @@ def prepare_worker_source_inputs(config, job, node, password=None):
         for source in sources:
             source_node = config["nodes"][source["node_id"]]
             source_password = password_for_node(config, source["node_id"], password)
-            source_host = source_node.get("ssh_host") or source_node.get("weft_host")
+            source_host = source_host_for_node_path(config, source["node_id"], source["path"])
             inspection = call_endpoint(
                 source_host, "inspect_source_input",
                 password=source_password, path=source["path"],
-                allowed_roots=source_node.get("asset_source_roots", []), timeout=3600,
+                allowed_roots=source_roots_for_node(config, source["node_id"]), timeout=3600,
             )
             manifest.append({
                 "name": source["name"], "node_id": source["node_id"],
@@ -995,6 +997,16 @@ def refresh_job(config, queue, job, password=None):
                 matching = [item for item in manifest if item.get("relative_path") == relative]
                 if not matching:
                     raise ValueError("cleanup path is missing its worker completion manifest: " + relative)
+            indexable_paths = [
+                item["path"] for item in manifest
+                if item.get("status") == "ready" and item.get("size_bytes") is not None
+                and item.get("mtime_ns") is not None
+            ]
+            if indexable_paths:
+                _record_indexed_absolute_paths(
+                    config, queue.database, job["assigned_node"],
+                    indexable_paths, "task_output", password=password,
+                )
             job = queue.set_job_cleanup(job["job_id"], "running")
             node = node_for_job(config, job)
             result = call_endpoint(
@@ -1008,6 +1020,14 @@ def refresh_job(config, queue, job, password=None):
                 job["job_id"], status, receipt=result,
                 error=json.dumps(failed, ensure_ascii=False) if failed else None,
             )
+            if not failed:
+                from .file_index import FileIndex
+                index = FileIndex(queue.database)
+                for item in result.get("results", []):
+                    if item.get("deleted"):
+                        index.mark_absent(
+                            job["assigned_node"], item["path"], descendants=True,
+                        )
         except Exception as exc:
             job = queue.set_job_cleanup(job["job_id"], "failed", error=str(exc))
     if (
@@ -1138,6 +1158,7 @@ def archive_job_outputs(config, queue, job, password=None, claimed=False):
     ) as directory:
         local_root = Path(directory)
         archived_outputs = []
+        worker_output_paths = []
         archived_paths = set()
         for relative in outputs:
             if job.get("execution_backend") == "weft":
@@ -1159,6 +1180,9 @@ def archive_job_outputs(config, queue, job, password=None, claimed=False):
                     }]
                 weft_output = False
             for output_file in output_files:
+                source_path = output_file.get("path")
+                if source_path:
+                    worker_output_paths.append(source_path)
                 file_relative = output_file["relative_path"]
                 file_path = Path(file_relative)
                 if (file_path.is_absolute() or ".." in file_path.parts or not file_path.parts
@@ -1204,6 +1228,11 @@ def archive_job_outputs(config, queue, job, password=None, claimed=False):
             {"metadata": metadata, "outputs": archived_outputs},
             lock_dir, password=password,
         )
+        if worker_output_paths and job.get("execution_backend", "ssh") == "ssh":
+            _record_indexed_absolute_paths(
+                config, queue.database, job["assigned_node"],
+                worker_output_paths, "task_output", password=password,
+            )
     return queue.set_artifact_archive(job["job_id"], "uploaded", run_id=run_id)
 
 
@@ -1335,6 +1364,92 @@ def _archive_capacity(config, target, password):
     return report["available_bytes"]
 
 
+def _index_node_id(config, target):
+    node_id = target.get("node_id")
+    host = target.get("ssh_host")
+    if node_id is None and host:
+        node_id = next((
+            candidate_id for candidate_id, node in config.get("nodes", {}).items()
+            if node.get("ssh_host") == host
+        ), None)
+    return node_id or config.get("control_node_id")
+
+
+def _record_index_location(config, database, node_id, host, root, relative_paths, source, password):
+    from .file_index import FileIndex
+
+    if node_id is None:
+        return {"status": "node_id_unconfigured", "root_path": root}
+    root_path = absolute_path(root)
+    relatives = set()
+    for relative in relative_paths:
+        relative_path = Path(relative)
+        if relative_path.is_absolute() or ".." in relative_path.parts:
+            raise ValueError("File-index update contains an unsafe relative path")
+        current = Path()
+        for part in relative_path.parts:
+            current = current / part
+            relatives.add(current.as_posix())
+    if not relatives:
+        return {"status": "empty", "root_path": str(root_path)}
+    node = config.get("nodes", {}).get(node_id, {})
+    actual_host = host
+    if actual_host is None and node.get("ssh_host"):
+        actual_host = node["ssh_host"]
+    target_password = password_for_node(config, node_id, password) if node_id in config.get("nodes", {}) else password
+    metadata = call_endpoint(
+        actual_host, "inspect_index_paths", password=target_password,
+        root=str(root_path), relative_paths=sorted(relatives), timeout=300,
+    )
+    index = FileIndex(database)
+    index.register_root(node_id, str(root_path))
+    count = index.record_entries(node_id, str(root_path), metadata, source=source)
+    return {"status": "updated", "node_id": node_id, "root_path": str(root_path), "entries": count}
+
+
+def _record_indexed_absolute_paths(config, database, node_id, paths, source, password=None):
+    from .file_index import FileIndex, configured_index_roots
+
+    if node_id not in config.get("nodes", {}):
+        return []
+    indexed_roots = [
+        item for item in configured_index_roots(config)
+        if item["node_id"] == node_id
+    ]
+    host_node = config["nodes"][node_id]
+    host = host_node.get("ssh_host") or host_node.get("weft_host")
+    target_password = password_for_node(config, node_id, password)
+    groups = {}
+    for value in paths:
+        candidate = Path(value)
+        if not candidate.is_absolute():
+            continue
+        matching = [
+            item for item in indexed_roots
+            if candidate == Path(item["root_path"]) or Path(item["root_path"]) in candidate.parents
+        ]
+        if not matching:
+            continue
+        root = max(matching, key=lambda item: len(Path(item["root_path"]).parts))
+        relative = candidate.relative_to(Path(root["root_path"])).as_posix()
+        if relative == ".":
+            continue
+        groups.setdefault(root["root_path"], {"root": root, "paths": set()})["paths"].add(relative)
+    index = FileIndex(database)
+    results = []
+    for root_path, group in groups.items():
+        root = group["root"]
+        records = call_endpoint(
+            root.get("ssh_host"), "inspect_index_paths",
+            password=target_password, root=root_path,
+            relative_paths=sorted(group["paths"]), timeout=300,
+        )
+        index.register_root(node_id, root_path)
+        count = index.record_entries(node_id, root_path, records, source=source)
+        results.append({"root_path": root_path, "entries": count})
+    return results
+
+
 def publish(config, run_id, source, spec, lock_dir, password=None):
     run_id = identifier(run_id)
     source = source.resolve(strict=True)
@@ -1410,6 +1525,7 @@ def publish(config, run_id, source, spec, lock_dir, password=None):
     metadata = spec.get("metadata", {})
     registered = []
     backup_results = []
+    backup_index_paths = []
     for entry in manifest["files"]:
         suffix = Path(entry["path"]).suffix.lower()
         asset_type = "checkpoint" if suffix in (".pt", ".pth", ".ckpt", ".safetensors") else "artifact"
@@ -1426,6 +1542,7 @@ def publish(config, run_id, source, spec, lock_dir, password=None):
                 backup_result = backup_asset(config, entry, run_id, source_target=selected, password=password)
                 backup_status = "verified"
                 backup_results.append(backup_result)
+                backup_index_paths.append("runs/{}/{}".format(run_id, entry["path"]))
             except Exception as exc:
                 backup_status = "failed"
                 backup_results.append({"path": canonical_path, "status": "failed", "error": str(exc)})
@@ -1447,9 +1564,23 @@ def publish(config, run_id, source, spec, lock_dir, password=None):
         if asset["backup_status"] != backup_status:
             asset = registry.set_backup_status(asset["asset_id"], backup_status)
         registered.append(asset)
+    selected_node_id = _index_node_id(config, selected)
+    index_updates = [_record_index_location(
+        config, database, selected_node_id, selected.get("ssh_host"), root,
+        ["runs/{}/{}".format(run_id, entry["path"]) for entry in manifest["files"]],
+        "archive", password,
+    )]
+    backup = config.get("backup")
+    if backup_index_paths and isinstance(backup, dict):
+        backup_node_id = _index_node_id(config, backup)
+        index_updates.append(_record_index_location(
+            config, database, backup_node_id, backup.get("ssh_host"), backup["root"],
+            backup_index_paths, "backup", password,
+        ))
     return {
         "run_id": run_id, "path": destination, "existing": existing,
         "archive_root": root, "assets": registered, "backups": backup_results,
+        "file_index_updates": index_updates,
     }
 
 
@@ -1542,6 +1673,7 @@ def parser():
     add_node.add_argument("--audit-path", action="append", required=True)
     add_node.add_argument("--usage-path", action="append", default=[])
     add_node.add_argument("--asset-source-root", action="append", default=[])
+    add_node.add_argument("--file-index-root", action="append", default=[])
     add_node.add_argument("--worker-state-dir")
     add_node.add_argument("--worker-asset-cache")
     add_node.add_argument("--worker-fetch-launcher")
@@ -1626,6 +1758,23 @@ def parser():
     storage = commands.add_parser("storage", help="audit and manage configured local caches")
     storage_commands = storage.add_subparsers(dest="storage_command", required=True)
     storage_commands.add_parser("cache-inventory", help="report worker cache usage and file age")
+    index = storage_commands.add_parser("index", help="search and refresh metadata-only server file indexes")
+    index_commands = index.add_subparsers(dest="index_command", required=True)
+    index_status = index_commands.add_parser("status", help="show indexed roots and their scan status")
+    index_status.add_argument("--node-id")
+    index_scan = index_commands.add_parser("scan", help="scan configured roots once and update the central index")
+    index_scan.add_argument("--node-id")
+    index_scan.add_argument("--root")
+    index_search = index_commands.add_parser("search", help="find files by name, path or metadata")
+    index_search.add_argument("query", nargs="?")
+    index_search.add_argument("--node-id")
+    index_search.add_argument("--filename")
+    index_search.add_argument("--path")
+    index_search.add_argument("--kind", choices=("file", "directory", "symlink", "other"))
+    index_search.add_argument("--min-size", type=int)
+    index_search.add_argument("--max-size", type=int)
+    index_search.add_argument("--limit", type=int, default=100)
+    index_search.add_argument("--offset", type=int, default=0)
     cleanup = storage_commands.add_parser("cleanup", help="preview or apply an exact cache and expired snapshot cleanup manifest")
     cleanup_mode = cleanup.add_mutually_exclusive_group(required=True)
     cleanup_mode.add_argument("--dry-run", action="store_true")
@@ -1660,6 +1809,34 @@ def main():
         project_registry = ProjectRegistry(database)
         if args.command == "storage" and args.storage_command == "cache-inventory":
             result = worker_cache_inventory(config, password=password)
+        elif args.command == "storage" and args.storage_command == "index":
+            file_index = FileIndex(database)
+            roots = configured_index_roots(config)
+            for root in roots:
+                file_index.register_root(root["node_id"], root["root_path"])
+            if args.index_command == "status":
+                statuses = {
+                    (item["node_id"], item["root_path"]): item
+                    for item in file_index.roots(node_id=args.node_id)
+                }
+                result = [
+                    dict(root, **{
+                        key: statuses.get((root["node_id"], root["root_path"]), {}).get(key)
+                        for key in ("scan_status", "scan_started_at", "scan_completed_at", "last_updated_at", "indexed_entries", "scan_error")
+                    })
+                    for root in roots if args.node_id is None or root["node_id"] == args.node_id
+                ]
+            elif args.index_command == "scan":
+                result = scan_configured_roots(
+                    file_index, config, node_id=args.node_id, root_path=args.root,
+                    password=password,
+                )
+            else:
+                result = file_index.search(
+                    query=args.query, node_id=args.node_id, filename=args.filename,
+                    path=args.path, kind=args.kind, min_size=args.min_size,
+                    max_size=args.max_size, limit=args.limit, offset=args.offset,
+                )
         elif args.command == "storage":
             if not config.get("managed_cache_roots") and not config.get("nodes"):
                 raise ValueError("Configure managed_cache_roots or worker nodes before running cleanup")
@@ -1723,6 +1900,7 @@ def main():
         elif args.command == "jobs":
             if args.jobs_command == "submit":
                 spec = yaml.safe_load(args.spec.read_text())
+                spec = resolve_file_requirements(spec, FileIndex(database), config)
                 spec = resolve_source_inputs(resolve_job_inputs(spec, registry), config, password=password)
                 spec = resolve_source_workspace(spec, config, password=password)
                 placement = live_placement_report(spec, config, queue, password=password)
@@ -1730,6 +1908,7 @@ def main():
                 result["placement"] = placement
             elif args.jobs_command == "sweep":
                 spec = yaml.safe_load(args.spec.read_text())
+                spec = resolve_file_requirements(spec, FileIndex(database), config)
                 spec = resolve_source_inputs(resolve_job_inputs(spec, registry), config, password=password)
                 spec = resolve_source_workspace(spec, config, password=password)
                 placement = live_placement_report(spec, config, queue, password=password)
@@ -1799,6 +1978,7 @@ def main():
                     "audit_paths": args.audit_path,
                     "usage_paths": args.usage_path,
                     "asset_source_roots": args.asset_source_root,
+                    "file_index_roots": args.file_index_root,
                     "environments": parse_environment_launchers(args.environment_launcher),
                 }
                 for field, value in (

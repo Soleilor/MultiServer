@@ -1030,6 +1030,48 @@ def preview_archive_staging(data):
     return {"status": "scanned", "entries": entries, "skipped": skipped}
 
 
+def inspect_index_paths(data):
+    """Read filesystem metadata for exact in-root paths without hashing contents."""
+    root = Path(data["root"]).expanduser()
+    if not root.is_absolute() or ".." in root.parts or root.resolve(strict=True) != root:
+        raise ValueError("File index root must be an absolute non-symlink path")
+    paths = data.get("relative_paths")
+    if not isinstance(paths, list) or any(not isinstance(item, str) for item in paths):
+        raise ValueError("relative_paths must be a list of paths")
+    entries = []
+    for relative in sorted(set(paths)):
+        path = resolve_file_index_path(root, relative)
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode):
+            kind, size = "file", info.st_size
+        elif stat.S_ISDIR(info.st_mode):
+            kind, size = "directory", None
+        else:
+            raise ValueError("Indexed archive path is not a regular file or directory: " + str(path))
+        entries.append({
+            "path": str(path), "kind": kind, "size_bytes": size,
+            "mtime_ns": info.st_mtime_ns, "mode": info.st_mode,
+        })
+    return entries
+
+
+def resolve_file_index_path(root, relative):
+    path = Path(relative)
+    if path.is_absolute() or not path.parts or path.as_posix() != relative:
+        raise ValueError("File index update path must be a normalized relative path")
+    current = root
+    for part in path.parts:
+        if part in (".", ".."):
+            raise ValueError("File index update path leaves its root")
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("File index update refuses symbolic links: " + str(current))
+    resolved = current.resolve(strict=True)
+    if resolved != root and root not in resolved.parents:
+        raise ValueError("File index update path leaves its root")
+    return resolved
+
+
 def inspect_job_output(data):
     root = Path(data["working_directory"]).expanduser().resolve(strict=True)
     relative = data["relative_path"]
@@ -1121,11 +1163,86 @@ def resolve_source_path(data):
     info = resolved.lstat()
     if stat.S_ISREG(info.st_mode):
         kind = "file"
+        size = info.st_size
     elif stat.S_ISDIR(info.st_mode):
         kind = "directory"
+        size = None
     else:
         raise ValueError("Input source must be a regular file or directory")
-    return {"kind": kind, "path": str(resolved)}
+    return {
+        "kind": kind, "path": str(resolved), "size_bytes": size,
+        "mtime_ns": info.st_mtime_ns,
+    }
+
+
+
+def walk_tree_batches(data):
+    """Stream a metadata-only tree snapshot without following symbolic links."""
+    root_text = data["root"]
+    root = Path(root_text)
+    if not root.is_absolute() or ".." in root.parts or str(root) != root_text:
+        raise ValueError("File index root must be an absolute normalized path")
+    if root.is_symlink() or not root.is_dir() or root.resolve(strict=True) != root:
+        raise ValueError("File index root must be an accessible non-symlink directory")
+    root_info = root.lstat()
+    batch = [{
+        "path": str(root), "kind": "directory", "size_bytes": None,
+        "mtime_ns": root_info.st_mtime_ns, "mode": root_info.st_mode,
+    }]
+    errors = []
+    omitted_errors = 0
+    count = 1
+    pending = [root]
+
+    def record_error(path, error):
+        nonlocal omitted_errors
+        if len(errors) < 1000:
+            errors.append({"path": str(path), "error": str(error)})
+        else:
+            omitted_errors += 1
+
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(str(directory)) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISDIR(info.st_mode):
+                            kind = "directory"
+                            size = None
+                            pending.append(path)
+                        elif stat.S_ISREG(info.st_mode):
+                            kind = "file"
+                            size = info.st_size
+                        elif stat.S_ISLNK(info.st_mode):
+                            kind = "symlink"
+                            size = info.st_size
+                        else:
+                            kind = "other"
+                            size = info.st_size
+                        batch.append({
+                            "path": str(path), "kind": kind, "size_bytes": size,
+                            "mtime_ns": info.st_mtime_ns, "mode": info.st_mode,
+                        })
+                        count += 1
+                        if len(batch) >= 500:
+                            yield {"type": "batch", "entries": batch}
+                            batch = []
+                    except OSError as exc:
+                        record_error(path, exc)
+        except OSError as exc:
+            record_error(directory, exc)
+        if len(batch) >= 500:
+            yield {"type": "batch", "entries": batch}
+            batch = []
+    if batch:
+        yield {"type": "batch", "entries": batch}
+    yield {
+        "type": "complete", "complete": not errors and omitted_errors == 0,
+        "entry_count": count, "errors": errors, "omitted_errors": omitted_errors,
+    }
 
 
 def inspect_source_input(data):
@@ -1670,6 +1787,8 @@ def dispatch(operation, data):
         return cleanup_job_files(data)
     if operation == "inspect_job_output":
         return inspect_job_output(data)
+    if operation == "inspect_index_paths":
+        return inspect_index_paths(data)
     if operation == "inspect_source_input":
         return inspect_source_input(data)
     if operation == "resolve_source_path":
@@ -1768,4 +1887,10 @@ def dispatch(operation, data):
 
 
 if __name__ == "__main__":
-    print(json.dumps(dispatch(sys.argv[1], json.load(sys.stdin)), ensure_ascii=False))
+    operation = sys.argv[1]
+    request = json.load(sys.stdin)
+    if operation == "stream_tree":
+        for event in walk_tree_batches(request):
+            print(json.dumps(event, ensure_ascii=False), flush=True)
+    else:
+        print(json.dumps(dispatch(operation, request), ensure_ascii=False))

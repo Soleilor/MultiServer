@@ -1,6 +1,6 @@
 # MultiServer documentation and Garage on node 37
 
-Node 37 is the archive destination for all project documentation. The editable source remains the MultiServer Git checkout. From its root, run `deploy/archive-docs-to-37.sh <ssh-host-alias>` after creating or editing documentation. The script gathers Markdown, RST, AsciiDoc and TXT files, keeps their repository-relative paths, creates a new date-and-time snapshot under `/home/Liq/Code/ResearchHub-archive/MultiServer/docs/`, and checks the SHA-256 manifest on node 37. It transfers files from the current repository directly to node 37. It does not pull data from other servers through the local machine.
+Node 37 is the archive destination for project documentation. The editable source remains the MultiServer Git checkout. Batch documentation changes and run `deploy/archive-docs-to-37.sh <ssh-host-alias>` once per day. The script gathers Markdown, RST, AsciiDoc and TXT files, keeps their repository-relative paths, creates a new date-and-time snapshot under `/home/Liq/Code/ResearchHub-archive/MultiServer/docs/`, and checks the SHA-256 manifest on node 37. It transfers files from the current repository directly to node 37. It does not pull data from other servers through the local machine.
 
 The documentation archive is separate from FRB experiment data and is not part of the ResearchHub artifact registry. The dated archive filesystem was observed mounted at `/home` with 943 GiB free on 2026-12-13. Capacity changes over time, so check it before adding large files.
 

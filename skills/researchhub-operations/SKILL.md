@@ -15,5 +15,5 @@ description: Use MultiServer for research cluster status, experiment submission 
 8. Begin cleanup with `storage cleanup --dry-run`. Review the exact manifest, active references, pin state, verified canonical copy and backup status. Apply only an explicitly approved plan ID and verify the audit record.
 9. Historical project directories, raw observations, annotations, unique checkpoints and unknown files are outside managed cache cleanup unless a specific migration manifest and approval cover them.
 
-10. After creating or editing any project documentation, run `deploy/archive-docs-to-37.sh <ssh-host-alias>` from the MultiServer repository root and confirm the remote SHA-256 manifest passes.
+10. Batch documentation edits and run `deploy/archive-docs-to-37.sh <ssh-host-alias>` once per day from the MultiServer repository root. Confirm the remote SHA-256 manifest passes for the daily snapshot.
 Use the REST API for Dashboard-backed operations and MCP tools when available. Keep read-only queries separate from write actions. Do not claim job isolation that the SSH backend cannot enforce.

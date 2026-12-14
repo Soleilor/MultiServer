@@ -998,6 +998,8 @@ def _validate_spec(spec):
         raise ValueError("inputs must be a list of asset IDs")
     if spec.get("input_requirements"):
         raise ValueError("input_requirements must be resolved against the asset catalog before queue insertion")
+    if spec.get("file_requirements"):
+        raise ValueError("file_requirements must be resolved against the file index before queue insertion")
     source_inputs = spec.get("source_inputs", [])
     if not isinstance(source_inputs, list):
         raise ValueError("source_inputs must be a list of server path declarations")
