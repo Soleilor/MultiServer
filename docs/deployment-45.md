@@ -1,6 +1,6 @@
 # MultiServer on node 45
 
-Latest deployment: December 14, 2026, commit `115ac40`. Historical dated entries below describe earlier snapshots and should be read as rollout history.
+Latest deployment record: December 14, 2026, commit `115ac40`. Historical dated entries below describe earlier snapshots and should be read as rollout history.
 
 - The node 45 source checkout was updated directly from `origin/codex/multiserver-v0` through the existing Mihomo proxy. Before updating, the full editable tree was copied to `~/.local/share/multiserver/backups/source-pre-115ac40-20261214-133937/source`; prior worktree changes were retained in Git stash `pre-deploy-115ac40-20261214-133937`.
 - The production queue had 125 terminal jobs and no queued, running or archive-followup tasks before deployment. Only the API and scheduler tmux sessions were restarted. Mihomo and MLflow remained running.
@@ -9,6 +9,11 @@ Latest deployment: December 14, 2026, commit `115ac40`. Historical dated entries
 - `/home/Liq/MultiServer-archive` is mode `0755`, allowing other accounts to read published files. Its `.staging` directory is mode `0700` and remains private to `liq` while uploads are incomplete. No permissions were changed in this deployment.
 
 Deployment snapshot: 2026-12-14.
+
+
+## Current source parity check
+
+At 16:43 CST on December 14, 2026, a read-only check on node 45 found the editable MultiServer checkout clean at `07c9150`. The installed `multiserver` package imports from that checkout. A fetch through node 45's existing Mihomo listener confirmed GitHub branch `codex/multiserver-v0` at `87a8b92`, four commits ahead of the deployed checkout. Thus the December 14 deployment record for `115ac40` is historical and included in `07c9150`, while later Dashboard input-path and CLI command updates are not deployed. API health returned `ok`, and API and scheduler tmux sessions were present. The last successful job-list request at 16:39 reported one queued job, no running jobs and no pending archive or cleanup follow-ups. A later full job-list read timed out, so the queue must be rechecked immediately before any deployment. No production files, queue records or service processes were changed during this parity check.
 Deployment snapshot: 2026-12-14. Dated entries below retain their original check dates.
 
 - On 2026-12-13, the clean user-space checkout was fast-forwarded from `c73c9ca` through `6a6e6cf` to `ccb2e47`. The API and scheduler sessions were restarted with no queued or running jobs. Mihomo remained running. The health check passed, the node registry returned six configured servers, and telemetry reported all six online.
