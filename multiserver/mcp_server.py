@@ -18,6 +18,7 @@ from .projects import ProjectRegistry, list_projects
 from .sweeps import expand_parameter_sweep, sweep_status
 from .node_registry import NodeRegistry
 from .source_inputs import resolve_source_inputs
+from .placement import live_placement_report
 
 
 TOOLS = [
@@ -247,12 +248,28 @@ class Gateway:
                 password=self.password,
             )
         if name == "submit_experiment":
-            return self.jobs.submit(resolve_source_inputs(resolve_job_inputs(arguments, self.assets), self.config, password=self.password))
+            resolved = resolve_source_inputs(
+                resolve_job_inputs(arguments, self.assets), self.config, password=self.password,
+            )
+            placement = live_placement_report(
+                resolved, self.config, self.jobs, password=self.password,
+            )
+            job = self.jobs.submit(resolved)
+            job["placement"] = placement
+            return job
         if name == "submit_parameter_sweep":
-            resolved = resolve_source_inputs(resolve_job_inputs(arguments, self.assets), self.config, password=self.password)
+            resolved = resolve_source_inputs(
+                resolve_job_inputs(arguments, self.assets), self.config, password=self.password,
+            )
+            placement = live_placement_report(
+                resolved, self.config, self.jobs, password=self.password,
+            )
             sweep_id, specifications = expand_parameter_sweep(resolved)
             jobs = self.jobs.submit_many(specifications)
-            return {"sweep_id": sweep_id, "job_count": len(jobs), "jobs": jobs}
+            for job in jobs:
+                job["placement"] = placement
+            return {"sweep_id": sweep_id, "job_count": len(jobs), "jobs": jobs,
+                    "placement": placement}
         if name == "get_experiment_status":
             return refresh_job(
                 self.config, self.jobs, self.jobs.get(arguments["job_id"]),

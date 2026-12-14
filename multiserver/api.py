@@ -22,6 +22,7 @@ from .projects import ProjectRegistry, list_projects
 from .sweeps import expand_parameter_sweep, sweep_status
 from .node_registry import ActiveNodeJobsError, NodeAlreadyExistsError, NodeRegistry
 from .source_inputs import resolve_source_inputs
+from .placement import placement_report
 
 
 class SourceInputLocation(BaseModel):
@@ -167,6 +168,23 @@ def create_app(config_path=None, queue=None):
             if node.get("enabled", True)
         }
 
+    def placement_cluster_snapshot():
+        get_cached_cluster()
+        if cluster_cache and time.monotonic() - cluster_cache_updated_at <= 30:
+            return cluster_cache
+        return {
+            node_id: {"node_id": node_id, "status": "checking", "gpus": [], "disks": []}
+            for node_id, node in config.get("nodes", {}).items()
+            if node.get("enabled", True)
+        }
+
+    def current_placement(spec):
+        return placement_report(
+            spec, placement_cluster_snapshot(), config, config.get("input_locations"),
+            config.get("scheduler", {}).get("max_shared_gpu_utilization_percent", 50),
+            job_queue.placement_reservations_by_node(),
+        )
+
     dashboard = Path(__file__).with_name("dashboard")
     app.mount("/dashboard", StaticFiles(directory=dashboard), name="dashboard")
 
@@ -263,7 +281,18 @@ def create_app(config_path=None, queue=None):
             # Queue reads must remain local and side-effect free. Remote worker
             # reconciliation belongs to the scheduler, otherwise one stale
             # cleanup SSH request can block the entire Dashboard job list.
-            return job_queue.list(state=state, limit=limit, project_id=project_id)
+            jobs = job_queue.list(state=state, limit=limit, project_id=project_id)
+            queued = [job for job in jobs if job.get("state") == "queued"]
+            if queued:
+                cluster = placement_cluster_snapshot()
+                occupied = job_queue.placement_reservations_by_node()
+                for job in queued:
+                    job["placement"] = placement_report(
+                        job["spec"], cluster, config, config.get("input_locations"),
+                        config.get("scheduler", {}).get("max_shared_gpu_utilization_percent", 50),
+                        occupied,
+                    )
+            return jobs
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
@@ -370,7 +399,10 @@ def create_app(config_path=None, queue=None):
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id):
         try:
-            return job_queue.get(job_id)
+            job = job_queue.get(job_id)
+            if job.get("state") == "queued":
+                job["placement"] = current_placement(job["spec"])
+            return job
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -380,7 +412,16 @@ def create_app(config_path=None, queue=None):
         try:
             values = resolve_job_inputs(values, registry)
             values = resolve_source_inputs(values, config, password=ssh_password)
-            return job_queue.submit(values)
+            report = current_placement(values)
+            if report["status"] == "impossible":
+                raise HTTPException(status_code=422, detail={
+                    "code": "placement_impossible",
+                    "message": report["summary"],
+                    "node_reasons": report["node_reasons"],
+                })
+            job = job_queue.submit(values)
+            job["placement"] = report
+            return job
         except InputResolutionError as exc:
             raise HTTPException(status_code=422, detail=exc.payload)
         except ValueError as exc:
@@ -400,8 +441,18 @@ def create_app(config_path=None, queue=None):
             values = resolve_job_inputs(values, registry)
             values = resolve_source_inputs(values, config, password=ssh_password)
             sweep_id, specifications = expand_parameter_sweep(values)
+            report = current_placement(values)
+            if report["status"] == "impossible":
+                raise HTTPException(status_code=422, detail={
+                    "code": "placement_impossible",
+                    "message": report["summary"],
+                    "node_reasons": report["node_reasons"],
+                })
             jobs = job_queue.submit_many(specifications)
-            return {"sweep_id": sweep_id, "job_count": len(jobs), "jobs": jobs}
+            for job in jobs:
+                job["placement"] = report
+            return {"sweep_id": sweep_id, "job_count": len(jobs), "jobs": jobs,
+                    "placement": report}
         except InputResolutionError as exc:
             raise HTTPException(status_code=422, detail=exc.payload)
         except ValueError as exc:

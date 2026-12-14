@@ -38,6 +38,7 @@ from .credentials import password_for_node
 from .archive_storage import storage_targets, target_for_path, choose_target
 from .input_requirements import resolve_job_inputs
 from .source_inputs import resolve_source_inputs
+from .placement import live_placement_report
 
 
 ENDPOINT_SOURCE = Path(__file__).with_name("endpoint.py")
@@ -1544,13 +1545,19 @@ def main():
             if args.jobs_command == "submit":
                 spec = yaml.safe_load(args.spec.read_text())
                 spec = resolve_source_inputs(resolve_job_inputs(spec, registry), config, password=password)
+                placement = live_placement_report(spec, config, queue, password=password)
                 result = queue.submit(spec)
+                result["placement"] = placement
             elif args.jobs_command == "sweep":
                 spec = yaml.safe_load(args.spec.read_text())
                 spec = resolve_source_inputs(resolve_job_inputs(spec, registry), config, password=password)
+                placement = live_placement_report(spec, config, queue, password=password)
                 sweep_id, specifications = expand_parameter_sweep(spec)
                 jobs = queue.submit_many(specifications)
-                result = {"sweep_id": sweep_id, "job_count": len(jobs), "jobs": jobs}
+                for job in jobs:
+                    job["placement"] = placement
+                result = {"sweep_id": sweep_id, "job_count": len(jobs), "jobs": jobs,
+                          "placement": placement}
             elif args.jobs_command == "list":
                 result = [
                     refresh_job(config, queue, job, password=password)

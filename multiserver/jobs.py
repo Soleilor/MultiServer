@@ -476,6 +476,21 @@ class JobQueue:
             reservations.setdefault(row["node_id"], set()).update(indices)
         return {node_id: sorted(indices) for node_id, indices in reservations.items()}
 
+    def placement_reservations_by_node(self):
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT node_id,gpu_indices_json,resources_json FROM reservations ORDER BY node_id"
+            ).fetchall()
+        reservations = {}
+        for row in rows:
+            item = reservations.setdefault(row["node_id"], {
+                "gpus": set(), "cpu_count": 0, "ram_mib": 0, "scratch_gib": 0,
+            })
+            item["gpus"].update(json.loads(row["gpu_indices_json"]))
+            for field in ("cpu_count", "ram_mib", "scratch_gib"):
+                item[field] += json.loads(row["resources_json"]).get(field, 0)
+        return reservations
+
     def cancel(self, job_id):
         now = time.time()
         with self._connect() as connection:

@@ -173,6 +173,10 @@ The command should normally load `MULTISERVER_INPUTS_JSON` in its code and read 
 
 When the source is already registered, prefer `input_requirements` with enough metadata to identify one verified asset. Use `source_inputs` when Codex knows the exact server and path or the file has not yet been registered. The standard Codex request contains the task command, resource needs, each input as an absolute server path, and important relative output paths. An optional input name can be supplied when the program expects a specific `MULTISERVER_INPUTS_JSON` key. Submit that declaration through `submit_experiment` (MCP) or `POST /api/jobs`; MultiServer handles worker placement, temporary input copies, result archival and eligible cleanup. Codex should not manually move datasets or intermediate files between servers. The Dashboard submission form accepts the same `source_inputs` JSON array.
 
+At submission, the REST API, direct MCP gateway and CLI now return a placement report. Fixed node, GPU model/count and registered environment requirements are checked against the latest cluster snapshot. A request that cannot fit any known online node is rejected with per-node reasons. If a candidate node is offline or its snapshot is stale, MultiServer keeps the job queued and marks the result as unverified. Queued-job API responses and the Dashboard show whether the task is currently runnable, waiting on load or reservations, or still unverified, with expandable node-level reasons. This report uses cached telemetry for REST requests and does not add SSH probes to Dashboard refreshes.
+
+The code repository itself still needs an existing `working_directory` on the selected worker. MultiServer does not yet accept a code-repository path and stage that workspace to another worker.
+
 通过 `jobs run-next` 为一个可行任务预留资源并启动远程 worker。Worker 在服务器用户态独立运行，日志和状态保存在节点的 `worker_state_dir`，默认位于 `~/.local/state/multiserver/jobs`。用 `jobs status` 轮询状态、`jobs logs` 读取日志、`jobs cancel` 显式发送终止信号。
 参数扫描使用独立 YAML 文件和 `parameters` 网格。命令参数及环境变量中以 `${parameter_name}` 引用扫描值。扫描最多展开 1000 个组合，并在一个 SQLite 事务中全部提交或全部回滚。每个任务保留共同的 `sweep_id`、组合序号和参数值，可从 API、MCP 或队列记录追踪。
 
