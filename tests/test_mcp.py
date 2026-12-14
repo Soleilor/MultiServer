@@ -43,6 +43,8 @@ class McpTests(unittest.TestCase):
         self.assertIn("input_requirements", by_name["submit_experiment"]["inputSchema"]["properties"])
         self.assertIn("input_requirements", by_name["submit_parameter_sweep"]["inputSchema"]["properties"])
         self.assertIn("source_inputs", by_name["submit_experiment"]["inputSchema"]["properties"])
+        self.assertIn("working directory", by_name["submit_experiment"]["description"])
+        self.assertIn("job-specific copy", by_name["submit_experiment"]["description"])
         self.assertIn("asset_source_roots", by_name["add_cluster_node"]["inputSchema"]["properties"])
         self.assertNotIn("required_environment", by_name["search_experiments"]["inputSchema"]["properties"])
         self.assertIn("environments", by_name["add_cluster_node"]["inputSchema"]["properties"])
