@@ -49,6 +49,8 @@ mkdir -p "$HOME/.config/multiserver"
 cp examples/cluster.example.json "$HOME/.config/multiserver/cluster.json"
 ```
 
+安装后提供 `researchhub` 和 `multiserver` 两个同义命令入口。新部署可使用规格命名 `researchhub`，已有脚本继续使用 `multiserver`。
+
 修改私有配置中的 SSH 别名、存储目录和资产清单。将资产登记为稳定路径和实际 SHA-256，同一资产内容变更时使用新的版本 ID。省略某个节点或存储项的 `ssh_host` 表示该项在命令执行的本机。控制机的 `nodes` 可以列出整个集群。计算节点只需存储配置及本次所需资产。
 
 存储根目录应当由实验账号管理，暂存目录与正式归档目录须在同一文件系统，且两者都应能由该账号写入。通过 Git 管理通用工具与研究代码，通过存储端归档数据和权重。

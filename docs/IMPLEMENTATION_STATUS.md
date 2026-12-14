@@ -15,7 +15,7 @@ One earlier succeeded job, `aa31bf92-f8c7-4ea0-9e09-2b274fd6005f`, has artifact 
 
 Codex workflow: use the REST-backed `submit_experiment` MCP tool to send the command, resource requirements, `source_inputs` server IDs and absolute paths, and declared important output paths together. MultiServer selects a worker, streams or reuses the input there, archives declared outputs and cleans eligible job copies. The Dashboard submission form now accepts the same `source_inputs` JSON array. This change does not make undeclared input discovery automatic: the task request must still name each required path, and task code must read staged inputs from `MULTISERVER_INPUTS_JSON`.
 
-The CLI now also exposes the specified nested forms `assets fetch ASSET_ID --cache DIR` and `archive verify RUN_ID`, while retaining the existing top-level `fetch` and `verify` spellings for compatibility. Both route through the existing checksum-verifying operations. Five focused parser/dispatch tests cover the new and legacy forms. This local CLI change has not been deployed to node 45; live service state was not checked in this update.
+The CLI now also exposes the specified nested forms `assets fetch ASSET_ID --cache DIR` and `archive verify RUN_ID`, while retaining the existing top-level `fetch` and `verify` spellings for compatibility. Both route through the existing checksum-verifying operations. Five focused parser/dispatch tests cover the new and legacy forms. This local CLI change has not been deployed to node 45; live service state was not checked in this update. Packaging now provides both the specification name `researchhub` and the existing `multiserver` console command, each mapped to the same CLI entry point.
 
 ## Current task input locations
 
