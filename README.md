@@ -49,6 +49,8 @@ mkdir -p "$HOME/.config/multiserver"
 cp examples/cluster.example.json "$HOME/.config/multiserver/cluster.json"
 ```
 
+安装后提供 `researchhub` 和 `multiserver` 两个同义命令入口。新部署可使用规格命名 `researchhub`，已有脚本继续使用 `multiserver`。
+
 修改私有配置中的 SSH 别名、存储目录和资产清单。将资产登记为稳定路径和实际 SHA-256，同一资产内容变更时使用新的版本 ID。省略某个节点或存储项的 `ssh_host` 表示该项在命令执行的本机。控制机的 `nodes` 可以列出整个集群。计算节点只需存储配置及本次所需资产。
 
 存储根目录应当由实验账号管理，暂存目录与正式归档目录须在同一文件系统，且两者都应能由该账号写入。通过 Git 管理通用工具与研究代码，通过存储端归档数据和权重。
@@ -149,7 +151,31 @@ input_requirements:
 outputs: [metrics.json, checkpoint.pt]
 ```
 
-`input_requirements` lets the submitter name needed files without first searching the asset catalog. At submission, MultiServer matches each selector against registered asset metadata and resolves it to an asset ID. A selector must identify exactly one asset marked `verified`; a missing, unverified or ambiguous match rejects the whole submission before any job is queued and returns candidate records where available. Selectors support `filename`, `sha256`, `asset_type`, `project_id`, `experiment_id`, `dataset_version` and `git_revision`; include enough fields to identify the intended version. This reads the catalog and does not crawl server filesystems. Existing explicit `inputs` asset IDs remain supported. The resolved asset IDs and provenance are stored with the job, then the scheduler uses the registered locations and worker cache to fetch the files.
+`input_requirements` lets the submitter name registered files without first searching the asset catalog. At submission, MultiServer matches each selector against registered asset metadata and resolves it to an asset ID. A selector must identify exactly one asset marked `verified`; a missing, unverified or ambiguous match rejects the whole submission before any job is queued and returns candidate records where available. Selectors support `filename`, `sha256`, `asset_type`, `project_id`, `experiment_id`, `dataset_version` and `git_revision`; include enough fields to identify the intended version. This reads the catalog and does not crawl server filesystems. Existing explicit `inputs` asset IDs remain supported. The resolved asset IDs and provenance are stored with the job, then the scheduler uses the registered locations and worker cache to fetch the files.
+
+For an unregistered file or directory, give Codex its absolute server path in `source_inputs`. MultiServer checks only that exact path against configured source roots on eligible nodes, in parallel. It does not recursively search server directories to locate it. When exactly one server contains the path, MultiServer records the source node automatically:
+
+```yaml
+name: frb-evaluation
+project: frb-v42
+required_environment: frb-py310-cuda12
+working_directory: /home/Liq/Code/FRB信号检测
+command: [python, train.py]
+source_inputs:
+  - /home/Liq/Code/ResearchHub-archive/FRB/events-v4.h5
+outputs: [metrics.json, checkpoint.pt]
+resources:
+  gpu_count: 1
+  cpu_count: 4
+```
+
+The command should normally load `MULTISERVER_INPUTS_JSON` in its code and read the path mapped by the input name. A path-only entry gets a default name from its basename, so the example input can be read as `json.loads(os.environ["MULTISERVER_INPUTS_JSON"])["events-v4.h5"]`. Add an optional `name` only when the program expects a different key. The matching node must list the path under `asset_source_roots`. If more than one node contains the same exact path, submission returns the matching node IDs so the intended copy can be selected with an optional `node_id`. Missing paths and inaccessible candidates are reported before a job is queued. MultiServer validates the declared path, then stages it directly from the source server to the selected worker over SSH, without storing the input payload on the Codex workstation or controller disk. If the selected worker already hosts the input, the scheduler passes its original path in place. Otherwise, it creates a job-specific cache copy, records a cleanup receipt, and removes that copy after the job reaches a terminal state. Failed cleanup is retried by scheduler reconciliation. Source files remain intact. Source-cache cleanup uses `source_input_cleanup_timeout_seconds` from the private cluster configuration, defaulting to 15 seconds and accepting 1–3600. Failed cleanup retries back off for five minutes by default. The scheduler checks all running jobs and handles at most one terminal cleanup or archive follow-up per cycle so unreachable Workers cannot delay fresh queue dispatch. The scheduler launches currently feasible queued work before reconciling terminal follow-ups, so a slow cleanup does not prevent a ready task from starting. After successful execution, declared `outputs` are transferred to the central archive and registered. Worker output cleanup follows the existing archive-before-delete rules. The selected worker must expose an SSH host for staging, and its Weft execution must use the same worker filesystem.
+
+When the source is already registered, prefer `input_requirements` with enough metadata to identify one verified asset. Use `source_inputs` when Codex knows the exact server and path or the file has not yet been registered. The standard Codex request contains the task command, resource needs, each input as an absolute server path, and important relative output paths. An optional input name can be supplied when the program expects a specific `MULTISERVER_INPUTS_JSON` key. Submit that declaration through `submit_experiment` (MCP) or `POST /api/jobs`; MultiServer handles worker placement, temporary input copies, result archival and eligible cleanup. Codex should not manually move datasets or intermediate files between servers. The Dashboard submission form accepts the same `source_inputs` JSON array.
+
+At submission, the REST API, direct MCP gateway and CLI now return a placement report. Fixed node, GPU model/count and registered environment requirements are checked against the latest cluster snapshot. A request that cannot fit any known online node is rejected with per-node reasons. If a candidate node is offline or its snapshot is stale, MultiServer keeps the job queued and marks the result as unverified. Queued-job API responses and the Dashboard show whether the task is currently runnable, waiting on load or reservations, or still unverified, with expandable node-level reasons. This report uses cached telemetry for REST requests and does not add SSH probes to Dashboard refreshes.
+
+The code repository itself still needs an existing `working_directory` on the selected worker. MultiServer does not yet accept a code-repository path and stage that workspace to another worker.
 
 通过 `jobs run-next` 为一个可行任务预留资源并启动远程 worker。Worker 在服务器用户态独立运行，日志和状态保存在节点的 `worker_state_dir`，默认位于 `~/.local/state/multiserver/jobs`。用 `jobs status` 轮询状态、`jobs logs` 读取日志、`jobs cancel` 显式发送终止信号。
 参数扫描使用独立 YAML 文件和 `parameters` 网格。命令参数及环境变量中以 `${parameter_name}` 引用扫描值。扫描最多展开 1000 个组合，并在一个 SQLite 事务中全部提交或全部回滚。每个任务保留共同的 `sweep_id`、组合序号和参数值，可从 API、MCP 或队列记录追踪。
@@ -160,11 +186,31 @@ outputs: [metrics.json, checkpoint.pt]
 
 API 使用 `POST /api/jobs/sweep` 提交相同结构，使用 `GET /api/sweeps/{sweep_id}` 查询整组任务状态，并在至少两个成员成功后返回它们的配置与归档指标对比。CLI 可用 `sweeps status SWEEP_ID` 查看同一汇总。MCP 提供 `submit_parameter_sweep` 和只读的 `get_sweep_status` 工具。命令数组会直接作为进程参数执行，模板值不会经 shell 求值。
 
-持续自动调度可在持有集群 SSH 凭据的控制主机运行 `multiserver --config "$CFG" scheduler run`。若主机管理员已启用 systemd user lingering，可安装 `deploy/multiserver-api.service` 与 `deploy/multiserver-scheduler.service`。没有 lingering 或 root 权限时，可用 `deploy/multiserver-start-tmux.sh`、`multiserver-run-api.sh` 和 `multiserver-run-scheduler.sh`，并在该用户的 `crontab` 添加 `@reboot $HOME/.local/share/multiserver/source/deploy/multiserver-start-tmux.sh`。脚本从 mode 0600 的 `~/.config/multiserver/credentials.env` 读取凭据，不将密码放进命令行。部署后确认控制主机能通过 SSH 登录 Worker 和存储端，否则相应任务无法调度或归档。
+持续自动调度可在持有集群 SSH 凭据的控制主机运行 `multiserver --config "$CFG" scheduler run`。若主机管理员已启用 systemd user lingering，可安装 `deploy/multiserver-api.service` 与 `deploy/multiserver-scheduler.service`。没有 lingering 或 root 权限时，可用 `deploy/multiserver-start-tmux.sh`、`multiserver-run-api.sh` 和 `multiserver-run-scheduler.sh`，并在该用户的 `crontab` 添加 `@reboot $HOME/.local/share/multiserver/source/deploy/multiserver-start-tmux.sh`。脚本从 mode 0600 的 `~/.config/multiserver/credentials.env` 读取凭据，并从 `~/.config/multiserver/runtime.env` 读取 `MULTISERVER_API_HOST` 和可选端口，不将控制主机地址写死在部署模板中。可参考 `deploy/multiserver-runtime.env.example`。部署后确认控制主机能通过 SSH 登录 Worker 和存储端，否则相应任务无法调度或归档。
 
-若配置 `outputs`，任务成功后 `jobs status`、`jobs list`、API 或 MCP 查询会按该相对路径清单从 Worker 拉回产物。SSH Worker 的目录产物会递归展开为普通文件，每个文件单独核对大小和 SHA-256，再发布到配置的中心存储并登记来源。符号链接和特殊文件会使该目录归档失败。Weft 任务通过其逐文件产物接口归档。归档失败会保留 `artifact_archive_status=failed` 和错误信息，后续状态查询会重试。没有 `outputs` 的任务不会自动归档文件。
+若配置 `outputs`，任务成功后 `jobs status`、`jobs list`、API 或 MCP 查询会按该相对路径清单从 Worker 拉回产物。SSH Worker 的目录产物会递归展开为普通文件，每个文件单独核对大小和 SHA-256，再发布到配置的归档存储并登记来源。符号链接和特殊文件会使该目录归档失败。Weft 任务通过其逐文件产物接口归档。归档失败会保留 `artifact_archive_status=failed` 和错误信息，后续状态查询会重试。没有 `outputs` 的任务不会自动归档文件。
 
-普通 SSH 任务成功且产物归档完成后，会自动清理落在该节点 `managed_temporary_roots` 中的已声明输出。额外中间文件必须逐项写入 `cleanup_paths`。清理前会核对任务结束时记录的设备号、inode、大小和修改时间，并检查活跃任务引用、硬链接和打开的文件句柄。未声明的临时文件和失败任务文件会保留。未配置受管临时目录的节点不会自动删除任务文件。Weft 任务也支持逐任务 `cleanup_paths`。任务成功并完成产物归档后，worker 才采集精确文件清单并沿用同一套身份、权限、硬链接、活动句柄和受管目录检查，再删除文件。
+归档存储可配置一个首选根目录和按顺序排列的 `fallbacks`。MultiServer 先检查已有的发布目录和可续传暂存目录，再按本次剩余文件大小、各目标实时可用空间和 `minimum_free_bytes` 选择位置。首选空间不足时会自动切换到下一个目标。新资产登记的是实际归档路径，因此取回权重、读取指标和验证归档时会自动路由到对应服务器。部署在多台服务器上的控制端和 Worker 取用器都需要包含该资产所在的归档目标配置。
+
+```json
+{
+  "storage": {
+    "root": "/archive/primary",
+    "minimum_free_bytes": 322122547200,
+    "fallbacks": [
+      {
+        "root": "/archive/secondary",
+        "ssh_host": "archive-node",
+        "node_id": "archive-node"
+      }
+    ]
+  }
+}
+```
+
+`minimum_free_bytes` 是归档写入后要保留的可用空间，以上示例为 300 GiB。首选根目录可在控制端本机，也可通过 `ssh_host` 指向远程归档节点。每个根目录必须唯一。新增归档目标不会移动已有资产，资产仍按登记的原路径读取。
+
+普通 SSH 和 Weft 任务成功且声明的输出文件全部归档后，会自动清理这些文件在任务工作目录中的 Worker 副本，无需把整个项目目录配置为可清理范围。清理前会核对任务结束时记录的设备号、inode、大小和修改时间，并针对归档输出比对已登记资产的 SHA-256；还会检查活跃任务引用、硬链接、打开的文件句柄和 Worker 端的实际路径。当前活动任务通过 `source_inputs` 引用某文件或目录时，重叠的输出会被保护。失败或取消任务的输出保留，Git 源码快照按其独立生命周期处理。额外中间文件必须逐项写入 `cleanup_paths`，只会在任务成功后删除。未声明的文件不会被扫描或删除。
 
 ```yaml
 outputs: [metrics.json]
@@ -173,7 +219,7 @@ cleanup_paths:
   - temp/last-batch.bin
 ```
 
-上述配置会先归档并登记 `metrics.json`，再尝试删除它和明确列出的中间文件。原来的 3 步 CPU 测试没有提交 `cleanup_paths`，所以当时的临时文件由人工删除。后续专用烟雾任务验证了声明路径会在归档后自动清理。
+任务会先归档并登记 `metrics.json`，再删除 Worker 上的 `metrics.json` 和明确列出的中间文件。未列入 `outputs` 或 `cleanup_paths` 的文件保持原样。
 
 共享集群上 SSH 资源预留无法阻止未登记进程在预留之后启动。Worker 心跳超时不会触发重复执行。调度器会检查 Worker 状态和实际进程，仍存活的孤儿任务继续保持运行；只有 Worker 和任务进程都不存在时才将任务标记失败并释放资源预留与缓存租约。节点暂时不可达或状态文件无法读取时，任务保持运行，需先核对进程状态再手动重试。
 
@@ -189,8 +235,11 @@ cleanup_paths:
 
 ```bash
 "$MS" --config "$CFG" publish project-run-001 /absolute/path/to/run /absolute/path/to/run.json
-"$MS" --config "$CFG" verify project-run-001
+"$MS" --config "$CFG" archive verify project-run-001
+"$MS" --config "$CFG" assets fetch dataset-v1 --cache "$HOME/.cache/multiserver/assets"
 ```
+
+`archive verify` 和 `assets fetch` 是规格中的分组命令。兼容旧脚本的顶层形式 `verify RUN_ID` 和 `fetch ASSET_ID --cache DIR` 仍然可用。
 
 为每次实验使用全局唯一的 run ID。发布端按清单把文件写入存储端暂存目录，逐个核对 SHA-256 后原子发布到 `runs/<run-id>/`。同一计算节点上重新执行相同的发布命令即可复用暂存文件。已发布的相同清单可以重复验证，冲突清单会报错。如果进程被强制终止并留下本机锁目录，确认该 run 已无发布进程后可用 `rmdir` 移除空锁目录，再重试。归档成功后，可将权重路径及 `verify` 返回的校验值登记为资产，供以后按版本拉取。
 

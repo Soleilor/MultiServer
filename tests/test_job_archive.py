@@ -9,6 +9,36 @@ from multiserver.jobs import JobQueue
 
 
 class JobArchiveTests(unittest.TestCase):
+    def test_remote_cleanup_root_does_not_need_to_exist_on_controller(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            queue = JobQueue(root / "state.sqlite3")
+            remote_root = "/mnt/remote-only/multiserver-cleanup"
+            job = queue.submit({
+                "name": "remote-root-cleanup", "working_directory": remote_root + "/run",
+                "command": ["true"], "cleanup_paths": ["scratch.tmp"],
+            })
+            with queue._connect() as connection:
+                connection.execute(
+                    "UPDATE jobs SET assigned_node='node-a' WHERE job_id=?", (job["job_id"],),
+                )
+            queue.start(job["job_id"], "node-a", 123, "/state", "/log", cleanup_status="pending")
+            manifest = [{
+                "relative_path": "scratch.tmp", "path": remote_root + "/run/scratch.tmp",
+                "device": 1, "inode": 2, "size_bytes": 4, "mtime_ns": 5, "status": "ready",
+            }]
+            queue.finish(job["job_id"], "succeeded", cleanup_manifest=manifest)
+            config = {"nodes": {"node-a": {
+                "ssh_host": "node-a", "managed_temporary_roots": [remote_root],
+            }}}
+            with patch("multiserver.cli.call_endpoint", return_value={
+                "results": [{"path": manifest[0]["path"], "deleted": True}], "deleted_count": 1,
+            }) as endpoint:
+                result = refresh_job(config, queue, queue.get(job["job_id"]))
+            self.assertEqual(result["cleanup_status"], "cleaned")
+            self.assertEqual(endpoint.call_args.args[1], "cleanup_job_files")
+            self.assertEqual(endpoint.call_args.kwargs["allowed_roots"], [remote_root, remote_root + "/run"])
+
     def test_weft_cleanup_captures_manifest_after_success_and_cleans(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -31,13 +61,13 @@ class JobArchiveTests(unittest.TestCase):
                     {"results": [{"path": manifest[0]["path"], "deleted": True}], "deleted_count": 1},
                 ]
                 result = refresh_job({"nodes": {"node-a": {
-                    "ssh_host": "node-a", "managed_temporary_roots": [str(root)],
+                    "ssh_host": "node-a", "managed_temporary_roots": [],
                 }}}, queue, queue.get(job["job_id"]))
             self.assertEqual(result["cleanup_status"], "cleaned")
             self.assertEqual(endpoint.call_args_list[0].args[1], "capture_job_cleanup_manifest")
             self.assertEqual(endpoint.call_args_list[1].args[1], "cleanup_job_files")
 
-    def test_weft_automatic_outputs_mark_cleanup_pending_under_managed_root(self):
+    def test_weft_automatic_outputs_cleanup_without_managed_roots(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             queue = JobQueue(root / "state.sqlite3")
@@ -71,13 +101,14 @@ class JobArchiveTests(unittest.TestCase):
                         ("job-" + job["job_id"], job["job_id"]),
                     )
                 result = refresh_job({"nodes": {"node-a": {
-                    "ssh_host": "node-a", "managed_temporary_roots": [str(root)],
+                    "ssh_host": "node-a", "managed_temporary_roots": [],
                 }}}, queue, queue.get(job["job_id"]))
             self.assertEqual(result["cleanup_status"], "cleaned", result.get("cleanup_error"))
             self.assertEqual(endpoint.call_args_list[0].kwargs["relative_paths"], ["result.json"])
             self.assertEqual(endpoint.call_args_list[1].kwargs["manifest"][0]["expected_sha256"], "a" * 64)
+            self.assertEqual(endpoint.call_args_list[1].kwargs["allowed_roots"], [str(root / "run")])
 
-    def test_outputs_in_managed_temporary_roots_are_eligible_for_cleanup(self):
+    def test_declared_outputs_are_eligible_for_cleanup_in_task_working_directory(self):
         node = {"managed_temporary_roots": ["/tmp/multiserver"]}
         spec = {
             "working_directory": "/tmp/multiserver/run-1",
@@ -90,7 +121,7 @@ class JobArchiveTests(unittest.TestCase):
         )
         self.assertEqual(automatic_output_cleanup_paths(node, {
             **spec, "working_directory": "/home/liq/project",
-        }), [])
+        }), ["metrics.json", "nested/weights.pt"])
         self.assertEqual(automatic_output_cleanup_paths(node, {
             **spec, "git_revision": "a" * 40,
         }), [])
@@ -263,7 +294,7 @@ class JobArchiveTests(unittest.TestCase):
                 state_path="/worker/state/job.json",
             )
 
-    def test_declared_temporary_file_cleanup_waits_for_managed_root(self):
+    def test_declared_temporary_file_cleanup_uses_task_working_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             queue = JobQueue(root / "state.sqlite3")
@@ -295,7 +326,7 @@ class JobArchiveTests(unittest.TestCase):
             self.assertEqual(result["cleanup_status"], "cleaned")
             endpoint.assert_called_once()
             self.assertEqual(endpoint.call_args.args[1], "cleanup_job_files")
-            self.assertEqual(endpoint.call_args.kwargs["allowed_roots"], [str(root.resolve())])
+            self.assertEqual(endpoint.call_args.kwargs["allowed_roots"], [str(root)])
 
     def test_archived_output_cleanup_uses_registered_canonical_hash_without_cleanup_paths(self):
         from multiserver.assets import AssetRegistry

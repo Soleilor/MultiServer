@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -57,9 +58,11 @@ class JobQueue:
             )""")
             connection.execute("CREATE INDEX IF NOT EXISTS cache_leases_active_hash ON cache_leases(state, sha256)")
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(jobs)")}
+            archive_timestamp_added = "artifact_archive_updated_at" not in columns
             for name, kind in (
                 ("remote_state_path", "TEXT"), ("log_path", "TEXT"),
                 ("artifact_archive_status", "TEXT NOT NULL DEFAULT 'not_requested'"),
+                ("artifact_archive_updated_at", "REAL"),
                 ("artifact_run_id", "TEXT"), ("artifact_error", "TEXT"),
                 ("mlflow_status", "TEXT NOT NULL DEFAULT 'not_configured'"),
                 ("mlflow_run_id", "TEXT"), ("mlflow_error", "TEXT"),
@@ -69,6 +72,9 @@ class JobQueue:
                 ("source_snapshot_path", "TEXT"),
                 ("source_snapshot_status", "TEXT NOT NULL DEFAULT 'not_requested'"),
                 ("source_snapshot_error", "TEXT"), ("priority", "INTEGER NOT NULL DEFAULT 0"),
+                ("source_input_cleanup_status", "TEXT NOT NULL DEFAULT 'not_requested'"),
+                ("source_input_cleanup_error", "TEXT"), ("source_input_cleanup_receipt_json", "TEXT"),
+                ("source_input_manifest_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("cleanup_status", "TEXT NOT NULL DEFAULT 'not_requested'"),
                 ("cleanup_manifest_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("cleanup_receipt_json", "TEXT"), ("cleanup_error", "TEXT"),
@@ -77,6 +83,11 @@ class JobQueue:
             ):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
+            if archive_timestamp_added:
+                connection.execute(
+                    "UPDATE jobs SET artifact_archive_updated_at=updated_at "
+                    "WHERE artifact_archive_status='uploading'"
+                )
             connection.execute("CREATE INDEX IF NOT EXISTS jobs_priority_created ON jobs(state,priority DESC,created_at,job_id)")
             connection.execute("CREATE INDEX IF NOT EXISTS jobs_reconcile_order ON jobs(state,last_reconciled_at,updated_at,created_at)")
             connection.execute("""CREATE TABLE IF NOT EXISTS reservations (
@@ -233,6 +244,9 @@ class JobQueue:
         record["cleanup_manifest"] = json.loads(record.pop("cleanup_manifest_json", "[]"))
         receipt = record.pop("cleanup_receipt_json", None)
         record["cleanup_receipt"] = json.loads(receipt) if receipt else None
+        source_receipt = record.pop("source_input_cleanup_receipt_json", None)
+        record["source_input_cleanup_receipt"] = json.loads(source_receipt) if source_receipt else None
+        record["source_input_manifest"] = json.loads(record.pop("source_input_manifest_json", "[]"))
         return record
 
     def submit(self, spec, parent_job_id=None):
@@ -333,11 +347,17 @@ class JobQueue:
             states = self._dependency_snapshot(connection)
         return [self._with_dependency_status(self._record(row), states) for row in rows]
 
-    def list_reconciliation_candidates(self, limit=1000, include_mlflow=False):
+    def list_reconciliation_candidates(
+        self, limit=1000, include_mlflow=False, source_cleanup_retry_seconds=300,
+    ):
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
         if not isinstance(include_mlflow, bool):
             raise ValueError("include_mlflow must be a Boolean")
+        if (not isinstance(source_cleanup_retry_seconds, int)
+                or isinstance(source_cleanup_retry_seconds, bool)
+                or source_cleanup_retry_seconds < 1):
+            raise ValueError("source_cleanup_retry_seconds must be a positive integer")
         candidate_filter = """
             state='running'
             OR (state='succeeded' AND (
@@ -347,6 +367,10 @@ class JobQueue:
                     OR cleanup_status IN ('pending','running','failed')
                 OR (? AND mlflow_status NOT IN ('synced','skipped'))
             ))
+            OR (state IN ('succeeded','failed','cancelled')
+                AND (source_input_cleanup_status='pending'
+                    OR (source_input_cleanup_status='failed'
+                        AND COALESCE(last_reconciled_at, 0) <= ?)))
             OR (? AND state IN ('failed','cancelled')
                 AND mlflow_status NOT IN ('synced','skipped'))
         """
@@ -355,7 +379,12 @@ class JobQueue:
                 "SELECT * FROM jobs WHERE " + candidate_filter + " "
                 "ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, "
                 "COALESCE(last_reconciled_at, updated_at), created_at, job_id LIMIT ?",
-                (include_mlflow, include_mlflow, limit),
+                (
+                    include_mlflow,
+                    time.time() - source_cleanup_retry_seconds,
+                    include_mlflow,
+                    limit,
+                ),
             ).fetchall()
             states = self._dependency_snapshot(connection)
         return [self._with_dependency_status(self._record(row), states) for row in rows]
@@ -447,6 +476,21 @@ class JobQueue:
             reservations.setdefault(row["node_id"], set()).update(indices)
         return {node_id: sorted(indices) for node_id, indices in reservations.items()}
 
+    def placement_reservations_by_node(self):
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT node_id,gpu_indices_json,resources_json FROM reservations ORDER BY node_id"
+            ).fetchall()
+        reservations = {}
+        for row in rows:
+            item = reservations.setdefault(row["node_id"], {
+                "gpus": set(), "cpu_count": 0, "ram_mib": 0, "scratch_gib": 0,
+            })
+            item["gpus"].update(json.loads(row["gpu_indices_json"]))
+            for field in ("cpu_count", "ram_mib", "scratch_gib"):
+                item[field] += json.loads(row["resources_json"]).get(field, 0)
+        return reservations
+
     def cancel(self, job_id):
         now = time.time()
         with self._connect() as connection:
@@ -490,10 +534,11 @@ class JobQueue:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
-                "UPDATE jobs SET state='running',assigned_node=?,worker_pid=?,remote_state_path=?,log_path=?,execution_backend=?,backend_job_id=?,backend_source_pin=?,execution_working_directory=?,source_snapshot_path=?,source_snapshot_status=?,source_snapshot_error=NULL,cleanup_status=?,cleanup_error=?,cleanup_manifest_json='[]',cleanup_receipt_json=NULL,updated_at=? WHERE job_id=? AND state='queued' AND assigned_node=?",
+                "UPDATE jobs SET state='running',assigned_node=?,worker_pid=?,remote_state_path=?,log_path=?,execution_backend=?,backend_job_id=?,backend_source_pin=?,execution_working_directory=?,source_snapshot_path=?,source_snapshot_status=?,source_snapshot_error=NULL,source_input_cleanup_status=?,source_input_cleanup_error=NULL,source_input_cleanup_receipt_json=NULL,cleanup_status=?,cleanup_error=?,cleanup_manifest_json='[]',cleanup_receipt_json=NULL,updated_at=? WHERE job_id=? AND state='queued' AND assigned_node=?",
                 (node_id, worker_pid, state_path, log_path, execution_backend, backend_job_id, backend_source_pin,
                  execution_working_directory, source_snapshot_path,
                  "ready" if source_snapshot_path else "not_requested",
+                 "pending" if json.loads(connection.execute("SELECT spec_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()["spec_json"]).get("source_inputs") else "not_requested",
                  cleanup_status, cleanup_error,
                  now, job_id, node_id),
             )
@@ -519,6 +564,32 @@ class JobQueue:
             row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         if row is None:
             raise ValueError(f"Unknown job ID: {job_id}")
+        return self._record(row)
+
+    def set_source_input_manifest(self, job_id, manifest):
+        if not isinstance(manifest, list) or any(not isinstance(item, dict) for item in manifest):
+            raise ValueError("source input manifest must be a list of objects")
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE jobs SET source_input_manifest_json=?,updated_at=? WHERE job_id=?",
+                (json.dumps(manifest, sort_keys=True), time.time(), job_id),
+            )
+        if cursor.rowcount != 1:
+            raise ValueError("Unknown job ID: " + job_id)
+        return self.get(job_id)
+
+    def set_source_input_cleanup(self, job_id, status, receipt=None, error=None):
+        if status not in ("not_requested", "pending", "cleaned", "failed"):
+            raise ValueError("Invalid source input cleanup state: " + status)
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE jobs SET source_input_cleanup_status=?,source_input_cleanup_receipt_json=?,source_input_cleanup_error=?,updated_at=? WHERE job_id=?",
+                (status, json.dumps(receipt, sort_keys=True) if receipt is not None else None,
+                 error, time.time(), job_id),
+            )
+            row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if cursor.rowcount != 1:
+            raise ValueError("Unknown job ID: " + job_id)
         return self._record(row)
 
     def finish(self, job_id, state, error=None, cleanup_manifest=None):
@@ -570,7 +641,7 @@ class JobQueue:
         return self.get(job_id)
 
     def cleanup_references(self, job_id, node_id, candidate_paths):
-        targets = {str(Path(path).resolve(strict=False)) for path in candidate_paths}
+        targets = {Path(os.path.abspath(str(Path(path)))) for path in candidate_paths}
         if not targets:
             return []
         with self._connect() as connection:
@@ -588,19 +659,31 @@ class JobQueue:
             if row["assigned_node"] not in (None, node_id):
                 continue
             working_directory = row["execution_working_directory"] or spec.get("working_directory")
-            if not isinstance(working_directory, str) or not Path(working_directory).is_absolute():
-                continue
-            root = Path(working_directory)
-            declared_paths = list(spec.get("outputs", [])) + list(spec.get("cleanup_paths", []))
-            declared_paths.extend(
-                value for value in spec.get("inputs", [])
-                if isinstance(value, str) and Path(value).is_absolute()
-            )
-            for relative in declared_paths:
-                path = Path(relative)
-                candidate = path if path.is_absolute() else root / path
-                if str(candidate.resolve(strict=False)) in targets:
+            if isinstance(working_directory, str) and Path(working_directory).is_absolute():
+                root = Path(working_directory)
+                declared_paths = list(spec.get("outputs", [])) + list(spec.get("cleanup_paths", []))
+                declared_paths.extend(
+                    value for value in spec.get("inputs", [])
+                    if isinstance(value, str) and Path(value).is_absolute()
+                )
+                if any(
+                    Path(os.path.abspath(str(path if path.is_absolute() else root / path))) in targets
+                    for path in (Path(relative) for relative in declared_paths)
+                ):
                     references.append({"job_id": row["job_id"], "reason": "active path reference"})
+                    continue
+            for source in spec.get("source_inputs", []):
+                if not isinstance(source, dict) or source.get("node_id") != node_id:
+                    continue
+                source_path = source.get("path")
+                if not isinstance(source_path, str) or not Path(source_path).is_absolute():
+                    continue
+                source_target = Path(os.path.abspath(source_path))
+                if any(
+                    target == source_target or source_target in target.parents or target in source_target.parents
+                    for target in targets
+                ):
+                    references.append({"job_id": row["job_id"], "reason": "active source input reference"})
                     break
         return references
 
@@ -671,9 +754,10 @@ class JobQueue:
         if status not in allowed:
             raise ValueError("Invalid artifact archive state: " + status)
         with self._connect() as connection:
+            now = time.time()
             cursor = connection.execute(
-                "UPDATE jobs SET artifact_archive_status=?,artifact_run_id=?,artifact_error=?,updated_at=? WHERE job_id=?",
-                (status, run_id, error, time.time(), job_id),
+                "UPDATE jobs SET artifact_archive_status=?,artifact_archive_updated_at=?,artifact_run_id=?,artifact_error=?,updated_at=? WHERE job_id=?",
+                (status, now, run_id, error, now, job_id),
             )
             if cursor.rowcount != 1:
                 raise ValueError(f"Unknown job ID: {job_id}")
@@ -697,7 +781,9 @@ class JobQueue:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT state,artifact_archive_status,updated_at FROM jobs WHERE job_id=?",
+                "SELECT state,artifact_archive_status,"
+                "COALESCE(artifact_archive_updated_at,updated_at) AS archive_updated_at "
+                "FROM jobs WHERE job_id=?",
                 (job_id,),
             ).fetchone()
             if row is None:
@@ -706,14 +792,14 @@ class JobQueue:
             claimable = row["state"] == "succeeded" and row["artifact_archive_status"] != "uploaded"
             lease_active = (
                 row["artifact_archive_status"] == "uploading"
-                and now - row["updated_at"] < stale_after_seconds
+                and now - row["archive_updated_at"] < stale_after_seconds
             )
             if not claimable or lease_active:
                 connection.commit()
                 return False
             connection.execute(
-                "UPDATE jobs SET artifact_archive_status='uploading',artifact_error=NULL,updated_at=? WHERE job_id=?",
-                (now, job_id),
+                "UPDATE jobs SET artifact_archive_status='uploading',artifact_archive_updated_at=?,artifact_error=NULL,updated_at=? WHERE job_id=?",
+                (now, now, job_id),
             )
             connection.commit()
             return True
@@ -732,6 +818,12 @@ class JobQueue:
                     "UPDATE cache_leases SET state='released',released_at=? WHERE job_id=? AND state='active'",
                     (now, job_id),
                 )
+                spec_row = connection.execute("SELECT spec_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                if json.loads(spec_row["spec_json"]).get("source_inputs"):
+                    connection.execute(
+                        "UPDATE jobs SET source_input_cleanup_status='pending' WHERE job_id=?",
+                        (job_id,),
+                    )
             row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             connection.commit()
         if row is None:
@@ -870,6 +962,23 @@ def _validate_spec(spec):
         raise ValueError("inputs must be a list of asset IDs")
     if spec.get("input_requirements"):
         raise ValueError("input_requirements must be resolved against the asset catalog before queue insertion")
+    source_inputs = spec.get("source_inputs", [])
+    if not isinstance(source_inputs, list):
+        raise ValueError("source_inputs must be a list of server path declarations")
+    source_names = set()
+    for item in source_inputs:
+        if (not isinstance(item, dict) or set(item) != {"name", "node_id", "path"}
+                or any(not isinstance(item.get(key), str) or not item[key] for key in ("name", "node_id", "path"))):
+            raise ValueError("source_inputs must contain name, node_id and path strings")
+        name, node_id, source_path = item["name"], item["node_id"], item["path"]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) or name in source_names or name in inputs:
+            raise ValueError("source_inputs names must be safe, unique and distinct from asset IDs")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", node_id):
+            raise ValueError("source_inputs node_id is invalid")
+        source = Path(source_path)
+        if not source.is_absolute() or ".." in source.parts or str(source) != source_path or source_path == "/":
+            raise ValueError("source_inputs paths must be normalized absolute paths below a root")
+        source_names.add(name)
     if "input_resolution" in spec and (
         not isinstance(spec["input_resolution"], list)
         or any(not isinstance(item, dict) for item in spec["input_resolution"])

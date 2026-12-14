@@ -1071,6 +1071,138 @@ def inspect_output_directory(root, directory):
     return sorted(files, key=lambda entry: entry["relative_path"])
 
 
+
+def resolve_source_path(data):
+    """Check one exact source path without recursively scanning its contents."""
+    source = Path(data["path"]).expanduser()
+    if not source.is_absolute() or ".." in source.parts:
+        raise ValueError("Input source must be an absolute normalized path")
+    roots = [Path(root).expanduser().resolve(strict=True) for root in data.get("allowed_roots", [])]
+    if not roots:
+        raise ValueError("Input source has no configured allowed roots")
+    cursor = Path(source.anchor)
+    for part in source.parts[1:]:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError("Input source contains a symbolic link: " + str(cursor))
+    resolved = source.resolve(strict=True)
+    if not any(resolved == root or root in resolved.parents for root in roots):
+        raise ValueError("Input source is outside configured asset_source_roots")
+    info = resolved.lstat()
+    if stat.S_ISREG(info.st_mode):
+        kind = "file"
+    elif stat.S_ISDIR(info.st_mode):
+        kind = "directory"
+    else:
+        raise ValueError("Input source must be a regular file or directory")
+    return {"kind": kind, "path": str(resolved)}
+
+
+def inspect_source_input(data):
+    source = Path(data["path"]).expanduser()
+    if not source.is_absolute() or ".." in source.parts:
+        raise ValueError("Input source must be an absolute normalized path")
+    roots = [Path(root).expanduser().resolve(strict=True) for root in data.get("allowed_roots", [])]
+    if not roots:
+        raise ValueError("Input source has no configured allowed roots")
+    cursor = Path(source.anchor)
+    for part in source.parts[1:]:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError("Input source contains a symbolic link: " + str(cursor))
+    resolved = source.resolve(strict=True)
+    if not any(resolved == root or root in resolved.parents for root in roots):
+        raise ValueError("Input source is outside configured asset_source_roots")
+    if resolved.is_file():
+        info = resolved.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Input source must be a regular file")
+        return {"kind": "file", "path": str(resolved), "files": [{
+            "relative_path": resolved.name, "size_bytes": info.st_size,
+            "mtime_ns": info.st_mtime_ns,
+        }]}
+    if not resolved.is_dir():
+        raise ValueError("Input source must be a regular file or directory")
+    files = []
+    for current, directories, filenames in os.walk(resolved, topdown=True, followlinks=False):
+        current_path = Path(current)
+        for name in list(directories):
+            child = current_path / name
+            info = child.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError("Input directory contains a symlink or special file: " + str(child))
+        for name in filenames:
+            child = current_path / name
+            info = child.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("Input directory contains a symlink or special file: " + str(child))
+            files.append({
+                "relative_path": child.relative_to(resolved).as_posix(),
+                "size_bytes": info.st_size, "mtime_ns": info.st_mtime_ns,
+            })
+    if not files:
+        raise ValueError("Input directory contains no regular files")
+    return {"kind": "directory", "path": str(resolved), "files": sorted(files, key=lambda item: item["relative_path"])}
+
+
+def prepare_source_cache(data):
+    root = Path(data["root"]).expanduser()
+    if not root.is_absolute() or root.resolve(strict=False) != root:
+        raise ValueError("Input cache root must be an absolute non-symlink path")
+    job_id = data["job_id"]
+    name = data["name"]
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,80}", job_id) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+        raise ValueError("Invalid job input cache identifier")
+    target_root = root / "source-inputs" / job_id
+    target = target_root / name
+    root.mkdir(parents=True, exist_ok=True)
+    for path in (root, root / "source-inputs", target_root, target):
+        if path.exists() and (path.is_symlink() or not path.is_dir()):
+            raise ValueError("Input cache path is not a real directory: " + str(path))
+        path.mkdir(exist_ok=True)
+    relative = Path(data.get("relative_path", ""))
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("Unsafe input cache relative path")
+    destination = target / relative if relative.parts else target
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.parent.resolve() != destination.parent or destination.is_symlink():
+        raise ValueError("Input cache destination contains a symlink")
+    return {"path": str(destination)}
+
+
+def cleanup_source_cache(data):
+    root = Path(data["root"]).expanduser()
+    job_id = data["job_id"]
+    if not root.is_absolute():
+        raise ValueError("Input cache root is unsafe")
+    if not root.exists() and not root.is_symlink():
+        return {"deleted": True, "already_absent": True, "path": str(root / "source-inputs" / job_id)}
+    if root.is_symlink() or root.resolve(strict=True) != root:
+        raise ValueError("Input cache root is unsafe")
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,80}", job_id):
+        raise ValueError("Invalid job input cache identifier")
+    parent = root / "source-inputs"
+    target = parent / job_id
+    if not parent.exists() or not target.exists():
+        return {"deleted": True, "already_absent": True, "path": str(target)}
+    if parent.is_symlink() or target.is_symlink() or not target.is_dir():
+        raise ValueError("Job input cache target is unsafe")
+    if target.resolve() != target or target.parent.resolve() != parent:
+        raise ValueError("Job input cache target escaped its configured root")
+    for current, directories, filenames in os.walk(target, followlinks=False):
+        current_path = Path(current)
+        for name in directories + filenames:
+            child = current_path / name
+            info = child.lstat()
+            if stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid():
+                raise ValueError("Job input cache contains a symlink or foreign-owned path")
+            if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                raise ValueError("Job input cache contains a special file")
+            if stat.S_ISREG(info.st_mode):
+                _ensure_cache_file_closed(child)
+    shutil.rmtree(str(target))
+    return {"deleted": True, "path": str(target)}
+
 def prepare_backup_path(data):
     root = Path(data["root"]).expanduser().resolve(strict=True)
     relative = Path(data["relative_path"])
@@ -1165,6 +1297,21 @@ def published(directory, manifest):
         raise ValueError(f"Run ID already has a different manifest: {directory.name}")
     verify(directory, manifest)
     return True
+
+
+def archive_capacity(root):
+    configured = Path(root).expanduser()
+    if not configured.is_absolute() or ".." in configured.parts:
+        raise ValueError("Archive root must be an absolute path without traversal")
+    candidate = configured
+    while not candidate.exists():
+        parent = candidate.parent
+        if parent == candidate:
+            raise ValueError("No existing parent directory for archive root")
+        candidate = parent
+    if candidate.is_symlink():
+        raise ValueError("Archive capacity path cannot traverse a symlink")
+    return inventory([str(candidate)], [])[0]
 
 
 def cache_inventory(root, cutoff):
@@ -1304,6 +1451,8 @@ def _ensure_cache_file_closed(path):
 def dispatch(operation, data):
     if operation == "inventory":
         return inventory(data["roots"], data["usage_paths"])
+    if operation == "archive_capacity":
+        return archive_capacity(data["root"])
     if operation == "cache_inventory":
         return cache_inventory(data["root"], data["cutoff"])
     if operation == "preview_asset_cache_cleanup":
@@ -1334,8 +1483,37 @@ def dispatch(operation, data):
         return cleanup_job_files(data)
     if operation == "inspect_job_output":
         return inspect_job_output(data)
+    if operation == "inspect_source_input":
+        return inspect_source_input(data)
+    if operation == "resolve_source_path":
+        return resolve_source_path(data)
+    if operation == "prepare_source_cache":
+        return prepare_source_cache(data)
+    if operation == "cleanup_source_cache":
+        return cleanup_source_cache(data)
     if operation == "preview_archive_staging":
         return preview_archive_staging(data)
+    if operation == "archive_staging_status":
+        root = Path(data["root"])
+        stage_root = root / ".staging"
+        stage_parent = stage_root / data["run_id"]
+        stage = stage_parent / data["stage_key"]
+        if not stage.exists():
+            return {"exists": False, "remaining_bytes": sum(item["bytes"] for item in data["manifest"]["files"])}
+        marker = stage / ".expected.json"
+        if any(path.is_symlink() for path in (root, stage_root, stage_parent, stage, marker)):
+            raise ValueError("Archive staging path is unsafe")
+        if not marker.is_file():
+            raise ValueError("Archive staging has no expected manifest")
+        expected = json.dumps(data["manifest"], sort_keys=True)
+        if marker.read_text() != expected:
+            raise ValueError("Archive staging contains a different manifest")
+        remaining_bytes = 0
+        for item in data["manifest"]["files"]:
+            path = resolve_file(stage, item["path"]) if (stage / item["path"]).exists() else None
+            current_size = path.stat().st_size if path else 0
+            remaining_bytes += max(0, item["bytes"] - current_size)
+        return {"exists": True, "remaining_bytes": remaining_bytes}
     if operation == "prepare_backup_path":
         return prepare_backup_path(data)
     if operation == "inspect_backup_file":

@@ -42,6 +42,12 @@ class McpTests(unittest.TestCase):
         self.assertIn("required_environment", by_name["submit_parameter_sweep"]["inputSchema"]["properties"])
         self.assertIn("input_requirements", by_name["submit_experiment"]["inputSchema"]["properties"])
         self.assertIn("input_requirements", by_name["submit_parameter_sweep"]["inputSchema"]["properties"])
+        self.assertIn("source_inputs", by_name["submit_experiment"]["inputSchema"]["properties"])
+        source_schema = by_name["submit_experiment"]["inputSchema"]["properties"]["source_inputs"]["items"]
+        self.assertEqual(source_schema["oneOf"][0]["type"], "string")
+        self.assertIn("working directory", by_name["submit_experiment"]["description"])
+        self.assertIn("job-specific copy", by_name["submit_experiment"]["description"])
+        self.assertIn("asset_source_roots", by_name["add_cluster_node"]["inputSchema"]["properties"])
         self.assertNotIn("required_environment", by_name["search_experiments"]["inputSchema"]["properties"])
         self.assertIn("environments", by_name["add_cluster_node"]["inputSchema"]["properties"])
 
@@ -123,6 +129,24 @@ class McpTests(unittest.TestCase):
             })
         self.assertEqual(raised.exception.payload["issues"][0]["reason"], "missing")
         self.assertEqual(len(self.gateway.jobs.list(limit=100)), 1)
+
+    def test_direct_submit_accepts_an_exact_path_under_a_configured_source_root(self):
+        self.gateway.node_registry.add("source", {
+            "ssh_host": "source-host", "audit_paths": ["/srv/data"],
+            "asset_source_roots": ["/srv/data/archive"],
+        })
+        self.gateway.config.clear()
+        self.gateway.config.update(json.loads(self.gateway.config_path.read_text()))
+        job = self.gateway.call("submit_experiment", {
+            "name": "path-input", "command": ["true"], "working_directory": "/tmp",
+            "source_inputs": [{"name": "events", "node_id": "source", "path": "/srv/data/archive/events.h5"}],
+        })
+        self.assertEqual(job["spec"]["source_inputs"][0]["name"], "events")
+        with self.assertRaisesRegex(ValueError, "outside"):
+            self.gateway.call("submit_experiment", {
+                "name": "outside-path", "command": ["true"], "working_directory": "/tmp",
+                "source_inputs": [{"name": "private", "node_id": "source", "path": "/srv/private/key"}],
+            })
 
     def test_direct_sweep_resolves_inputs_once_for_all_members(self):
         asset = self.gateway.assets.register({

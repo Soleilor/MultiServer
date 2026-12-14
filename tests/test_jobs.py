@@ -20,6 +20,29 @@ class JobQueueTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_source_input_cache_cleanup_is_reconciled_after_terminal_state(self):
+        job = self.queue.submit({
+            "name": "source-backed", "source_inputs": [
+                {"name": "events", "node_id": "source", "path": "/data/events.h5"},
+            ],
+        })
+        node = {
+            "status": "online", "cpu_count": 4,
+            "memory": {"MemAvailable": 4 * 1024 ** 3},
+            "disks": [{"available_bytes": 10 * 1024 ** 3}], "gpus": [],
+        }
+        reserved = self.queue.reserve_next({"worker": node})
+        self.queue.start(job["job_id"], "worker", 123, "/tmp/state", "/tmp/log")
+        terminal = self.queue.finish(job["job_id"], "succeeded")
+        self.assertEqual(terminal["source_input_cleanup_status"], "pending")
+        candidates = self.queue.list_reconciliation_candidates()
+        self.assertIn(job["job_id"], [item["job_id"] for item in candidates])
+        cleaned = self.queue.set_source_input_cleanup(
+            job["job_id"], "cleaned", receipt={"deleted": True},
+        )
+        self.assertEqual(cleaned["source_input_cleanup_receipt"]["deleted"], True)
+        self.assertNotIn(job["job_id"], [item["job_id"] for item in self.queue.list_reconciliation_candidates()])
+
     def test_reserved_gpu_indices_are_visible_until_job_finishes(self):
         cluster = {
             "node-a": {
@@ -127,6 +150,115 @@ class JobQueueTests(unittest.TestCase):
         ])
         self.assertEqual(result["spec"]["command"], ["python", "train.py"])
         self.assertEqual(result["environment_command"], ["conda", "run", "-n", "frb-py310"])
+
+    def test_run_next_stages_source_inputs_for_weft_workers(self):
+        job = self.queue.submit({
+            "name": "weft-source-input", "command": ["python", "train.py"],
+            "working_directory": "/tmp", "source_inputs": [
+                {"name": "events", "node_id": "source", "path": "/data/events.h5"},
+            ],
+        })
+        cluster = {"node-a": {
+            "status": "online", "cpu_count": 8,
+            "memory": {"MemAvailable": 8 * 1024 ** 3},
+            "disks": [{"available_bytes": 20 * 1024 ** 3}],
+            "gpus": [], "gpu_processes": [],
+        }}
+        config = {
+            "scheduler": {"backend": "weft"},
+            "nodes": {
+                "node-a": {"ssh_host": "worker-a", "weft_host": "worker-a", "audit_paths": ["/tmp"]},
+                "source": {"ssh_host": "source-host", "asset_source_roots": ["/data"]},
+            },
+        }
+        with patch("multiserver.cli.cluster_status", return_value=cluster):
+            with patch("multiserver.cli.prepare_worker_source_inputs", return_value=(
+                {"events": "/cache/job/events.h5"}, [{"name": "events"}],
+            )) as prepare:
+                with patch("multiserver.cli.WeftBackend") as backend:
+                    backend.return_value.submit.return_value = {"job_id": "wj89"}
+                    result = run_next_job(config, self.queue)
+        self.assertEqual(result["job_id"], job["job_id"])
+        prepare.assert_called_once()
+        submitted_spec = backend.return_value.submit.call_args.args[0]
+        self.assertEqual(json.loads(submitted_spec["env"]["MULTISERVER_INPUTS_JSON"]), {
+            "events": "/cache/job/events.h5",
+        })
+        self.assertEqual(result["source_input_manifest"], [{"name": "events"}])
+        self.assertEqual(result["source_input_cleanup_status"], "pending")
+
+    def test_run_next_cleans_staged_weft_inputs_when_submission_fails(self):
+        job = self.queue.submit({
+            "name": "weft-source-input-submit-failure", "command": ["python", "train.py"],
+            "working_directory": "/tmp", "source_inputs": [
+                {"name": "events", "node_id": "source", "path": "/data/events.h5"},
+            ],
+        })
+        cluster = {"node-a": {
+            "status": "online", "cpu_count": 8,
+            "memory": {"MemAvailable": 8 * 1024 ** 3},
+            "disks": [{"available_bytes": 20 * 1024 ** 3}],
+            "gpus": [], "gpu_processes": [],
+        }}
+        config = {
+            "scheduler": {"backend": "weft"},
+            "nodes": {
+                "node-a": {"ssh_host": "worker-a", "weft_host": "worker-a", "audit_paths": ["/tmp"]},
+                "source": {"ssh_host": "source-host", "asset_source_roots": ["/data"]},
+            },
+        }
+        with patch("multiserver.cli.cluster_status", return_value=cluster):
+            with patch("multiserver.cli.prepare_worker_source_inputs", return_value=(
+                {"events": "/cache/job/events.h5"}, [{"name": "events"}],
+            )):
+                with patch("multiserver.cli.cleanup_worker_source_inputs", return_value={
+                    "status": "cleaned", "deleted": True,
+                }) as cleanup:
+                    with patch("multiserver.cli.WeftBackend") as backend:
+                        backend.return_value.submit.side_effect = RuntimeError("weft rejected")
+                        with self.assertRaisesRegex(RuntimeError, "weft rejected"):
+                            run_next_job(config, self.queue)
+        cleanup.assert_called_once()
+        failed = self.queue.get(job["job_id"])
+        self.assertEqual(failed["state"], "failed")
+        self.assertEqual(failed["source_input_cleanup_status"], "cleaned")
+
+    def test_retains_staged_inputs_if_accepted_weft_job_cannot_be_recorded(self):
+        job = self.queue.submit({
+            "name": "weft-source-input-start-failure", "command": ["python", "train.py"],
+            "working_directory": "/tmp", "source_inputs": [
+                {"name": "events", "node_id": "source", "path": "/data/events.h5"},
+            ],
+        })
+        cluster = {"node-a": {
+            "status": "online", "cpu_count": 8,
+            "memory": {"MemAvailable": 8 * 1024 ** 3},
+            "disks": [{"available_bytes": 20 * 1024 ** 3}],
+            "gpus": [], "gpu_processes": [],
+        }}
+        config = {
+            "scheduler": {"backend": "weft"},
+            "nodes": {
+                "node-a": {"ssh_host": "worker-a", "weft_host": "worker-a", "audit_paths": ["/tmp"]},
+                "source": {"ssh_host": "source-host", "asset_source_roots": ["/data"]},
+            },
+        }
+        with patch("multiserver.cli.cluster_status", return_value=cluster):
+            with patch("multiserver.cli.prepare_worker_source_inputs", return_value=(
+                {"events": "/cache/job/events.h5"}, [{"name": "events"}],
+            )):
+                with patch("multiserver.cli.cleanup_worker_source_inputs") as cleanup:
+                    with patch("multiserver.cli.WeftBackend") as backend:
+                        backend.return_value.submit.return_value = {"job_id": "wj90"}
+                        with patch.object(self.queue, "start", side_effect=RuntimeError("queue write failed")):
+                            with self.assertRaisesRegex(RuntimeError, "queue write failed"):
+                                run_next_job(config, self.queue)
+        cleanup.assert_not_called()
+        failed = self.queue.get(job["job_id"])
+        self.assertEqual(failed["state"], "failed")
+        self.assertEqual(failed["source_input_cleanup_status"], "not_requested")
+        self.assertIn("retain staged inputs", failed["source_input_cleanup_error"])
+        backend.return_value.cancel.assert_called_once_with("wj90")
 
     def test_run_next_prepends_the_reserved_environment_for_weft_workers(self):
         job = self.queue.submit({
@@ -296,6 +428,28 @@ class JobQueueTests(unittest.TestCase):
         finished = self.queue.finish(job["job_id"], "failed", error="training failed")
         self.assertEqual(finished["cleanup_status"], "skipped")
         self.assertEqual(finished["cleanup_error"], "job did not succeed")
+
+    def test_cleanup_protects_source_inputs_used_by_active_jobs(self):
+        job = self.queue.submit({
+            "name": "produce-input", "working_directory": "/srv/project",
+            "outputs": ["data/events.h5"],
+        })
+        consumer = self.queue.submit({
+            "name": "consume-input", "source_inputs": [{
+                "name": "events", "node_id": "node-a", "path": "/srv/project/data",
+            }],
+        })
+        with self.queue._connect() as connection:
+            connection.execute(
+                "UPDATE jobs SET state='running',assigned_node='node-a' WHERE job_id=?",
+                (consumer["job_id"],),
+            )
+        references = self.queue.cleanup_references(
+            job["job_id"], "node-a", ["/srv/project/data/events.h5"],
+        )
+        self.assertEqual(references, [{
+            "job_id": consumer["job_id"], "reason": "active source input reference",
+        }])
 
     def test_cleanup_paths_must_be_unique_safe_relative_paths(self):
         valid = self.queue.submit({
@@ -666,6 +820,22 @@ class JobQueueTests(unittest.TestCase):
         self.queue.set_artifact_archive(job["job_id"], "failed", error="retry")
         self.assertTrue(self.queue.claim_artifact_archive(job["job_id"]))
 
+    def test_mlflow_updates_do_not_extend_artifact_archive_lease(self):
+        job = self.queue.submit({"name": "archive-lease-mlflow", "outputs": ["metrics.json"]})
+        with self.queue._connect() as connection:
+            connection.execute("UPDATE jobs SET state='succeeded' WHERE job_id=?", (job["job_id"],))
+        self.assertTrue(self.queue.claim_artifact_archive(job["job_id"]))
+        uploading = self.queue.set_artifact_archive(job["job_id"], "uploading")
+        self.queue.set_mlflow_sync(job["job_id"], "pending")
+        self.assertFalse(self.queue.claim_artifact_archive(job["job_id"]))
+        with self.queue._connect() as connection:
+            connection.execute(
+                "UPDATE jobs SET artifact_archive_updated_at=?,updated_at=? WHERE job_id=?",
+                (time.time() - 901, time.time(), job["job_id"]),
+            )
+        self.assertTrue(self.queue.claim_artifact_archive(job["job_id"]))
+        self.assertEqual(uploading["artifact_archive_status"], "uploading")
+
     def test_rejects_absolute_and_traversing_output_paths(self):
         for output in ("/tmp/result.pt", "../result.pt"):
             with self.assertRaisesRegex(ValueError, "safe relative path"):
@@ -723,6 +893,34 @@ class JobQueueTests(unittest.TestCase):
         self.queue.mark_reconciled(selected["job_id"], reconciled_at=9_999_999_999)
         next_selected = self.queue.list_reconciliation_candidates(limit=1)[0]
         self.assertNotEqual(next_selected["job_id"], selected["job_id"])
+
+    def test_scheduler_launches_queued_work_before_terminal_cleanup(self):
+        terminal = self.queue.submit({
+            "name": "terminal-cleanup", "source_inputs": [{
+                "name": "events", "node_id": "source", "path": "/archive/events.h5",
+            }],
+        })
+        self.queue.reserve_next({"worker": {
+            "status": "online", "cpu_count": 4,
+            "memory": {"MemAvailable": 4096},
+            "disks": [{"available_bytes": 4096}], "gpus": [],
+        }})
+        self.queue.start(terminal["job_id"], "worker", 123, "/tmp/state", "/tmp/log")
+        self.queue.finish(terminal["job_id"], "failed")
+
+        class StopScheduler(Exception):
+            pass
+
+        with patch("multiserver.cli.run_next_job", side_effect=[
+            {"state": "running", "job_id": "new-job", "assigned_node": "worker"},
+            StopScheduler(),
+        ]):
+            with patch("multiserver.cli.refresh_job") as refresh:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(StopScheduler):
+                        scheduler_loop({"nodes": {}}, self.queue.database, interval=1)
+        refresh.assert_not_called()
+        self.assertEqual(self.queue.get(terminal["job_id"])["source_input_cleanup_status"], "pending")
 
     def test_scheduler_continues_after_a_worker_reconciliation_error(self):
         jobs = [self.queue.submit({"name": "running-" + str(index)}) for index in range(2)]

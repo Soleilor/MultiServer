@@ -1,6 +1,7 @@
 (() => {
   const $ = (selector) => document.querySelector(selector);
   const state = { page: 'overview', jobs: [], assets: [], assetStorage: null, assetPage: { items: [], total: 0, limit: 50, offset: 0 }, assetRequest: 0, assetSearchTimer: null, nodes: {}, configuredNodes: [], jobState: '', cleanupPlan: null, cleanupHistory: null, busy: false, telemetryHistory: {}, selectedExperimentIds: new Set(), experimentResults: [], oomRetryJobId: null, oomRetryCandidates: [] };
+  let clusterRefreshToken = 0;
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   const bytes = (value) => {
     if (value == null) return '—';
@@ -9,12 +10,12 @@
     return amount.toFixed(unit ? 1 : 0) + ' ' + units[unit];
   };
   const date = (value) => value ? new Date(Number(value) * 1000).toLocaleString('zh-CN', {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}) : '—';
-  const statusLabel = {preview:'预览',applied:'已执行',partially_applied:'部分完成',online:'在线',offline:'离线',enabled:'已启用',disabled:'已停用',queued:'排队中',running:'运行中',succeeded:'已完成',failed:'失败',cancelled:'已取消',cleaned:'已清理',pending:'待清理',unsupported:'不支持',not_requested:'未申请',orphaned:'需检查'};
+  const statusLabel = {ready:'可运行',waiting:'等待资源',unverified:'待评估',impossible:'不可调度',preview:'预览',applied:'已执行',partially_applied:'部分完成',online:'在线',offline:'离线',checking:'检查中',enabled:'已启用',disabled:'已停用',queued:'排队中',running:'运行中',succeeded:'已完成',failed:'失败',cancelled:'已取消',cleaned:'已清理',pending:'待清理',unsupported:'不支持',not_requested:'未申请',orphaned:'需检查'};
   const pill = (status) => `<span class="status-pill ${esc(status)}">${esc(statusLabel[status] || status || '未知')}</span>`;
   async function api(path, options = {}, write = false) {
     const response = await fetch(path, { ...options, headers: { ...(options.body ? {'Content-Type':'application/json'} : {}), ...(options.headers || {}) } });
     const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.detail || `请求失败 (${response.status})`);
+    if (!response.ok) { const detail=body.detail; const message=typeof detail==='string'?detail:detail?.message||JSON.stringify(detail||{}); throw new Error(message||`请求失败 (${response.status})`); }
     return body;
   }
   function toast(message, error = false) {
@@ -67,6 +68,28 @@
       const disk = n.disks?.find(d => d.path.startsWith('/home')) || n.disks?.[0];
       return `<div class="node-row"><div><div class="node-title">服务器 ${esc(id)}</div><div class="node-host">${esc(n.hostname || '—')}</div></div><div class="node-gpu">${n.gpus?.length || 0} GPU <small>平均利用率 ${avg == null ? '—' : avg + '%'}</small></div><div class="node-resource">${disk ? `${bytes(disk.available_bytes)} 可用` : '磁盘 —'}<small class="muted">内存 ${memoryPercent(n.memory)}% 已用</small></div>${pill(n.status)}</div>`;
     }).join('') || '<div class="empty">暂无节点数据</div>';
+  }
+  function newestClusterSample(nodes) {
+    return Math.max(0, ...Object.values(nodes || {}).map(node => Number(node.telemetry_sampled_at) || 0));
+  }
+  function pollClusterRefresh(previousSample, token, attempts = 0) {
+    if (token !== clusterRefreshToken || attempts >= 15) return;
+    setTimeout(async () => {
+      if (token !== clusterRefreshToken) return;
+      try {
+        const nodes = await api('/api/cluster');
+        if (newestClusterSample(nodes) > previousSample) {
+          state.nodes = nodes;
+          renderCluster(); renderMetrics(); renderStorage();
+          $('#last-updated').textContent = '服务器状态更新于 ' + new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+          return;
+        }
+      } catch (error) {
+        toast('服务器状态：' + error.message, true);
+        return;
+      }
+      pollClusterRefresh(previousSample, token, attempts + 1);
+    }, 2000);
   }
   function renderHistoryChart(title, field, samples, color, maximum = 100) {
     const values = samples.map(sample => sample[field]);
@@ -166,7 +189,8 @@
       const nodeRestrictionHint=nodeRestrictions.length?`<div class="secondary-cell">节点限制：${nodeRestrictions.map(esc).join('、')}</div>`:'';
       const environmentHint=job.spec?.required_environment?`<div class="secondary-cell">运行环境：${esc(job.spec.required_environment)}</div>`:'';
       const failureHint=job.error?`<div class="secondary-cell">失败信息：${esc(job.error)}</div>`:'';
-      return `<tr><td><div class="primary-cell">${esc(job.name)}</div><div class="secondary-cell">优先级 ${esc(job.spec?.priority ?? 0)} · ${esc(job.job_id)}</div>${dependencyHint}${nodeRestrictionHint}${environmentHint}${failureHint}${archiveStatus}${cleanupStatus}</td><td>${esc(job.spec?.project || '—')}<div class="secondary-cell">${esc(job.spec?.git_revision || '未记录')}</div></td><td>${esc(job.assigned_node || '待分配')}</td><td>${esc(resources.gpu_count ?? 0)} GPU · ${esc(resources.cpu_count ?? '—')} CPU</td><td>${pill(job.state)}</td><td>${date(job.created_at)}</td><td><div class="row-actions"><button class="small-button" data-job="${esc(job.job_id)}" data-job-action="logs">日志</button>${job.state==='queued'||job.state==='running'?`<button class="small-button" data-job="${esc(job.job_id)}" data-job-action="cancel">取消</button>`:''}${job.state==='failed'&&Number(resources.gpu_count)>0?`<button class="small-button" data-job="${esc(job.job_id)}" data-job-action="diagnose-oom">分析 OOM</button>`:''}${job.state==='failed'||job.state==='cancelled'?`<button class="small-button" data-job="${esc(job.job_id)}" data-job-action="retry">重新提交</button>`:''}</div></td></tr>`;
+      const placementHint=job.state==='queued'&&job.placement?`<div class="secondary-cell placement-hint">${esc(job.placement.summary)}${job.placement.node_reasons&&Object.keys(job.placement.node_reasons).length?`<details><summary>节点评估</summary>${Object.entries(job.placement.node_reasons).map(([node,reason])=>`<div>${esc(node)}：${esc(reason)}</div>`).join('')}</details>`:''}</div>`:'';
+      return `<tr><td><div class="primary-cell">${esc(job.name)}</div><div class="secondary-cell">优先级 ${esc(job.spec?.priority ?? 0)} · ${esc(job.job_id)}</div>${dependencyHint}${nodeRestrictionHint}${environmentHint}${failureHint}${placementHint}${archiveStatus}${cleanupStatus}</td><td>${esc(job.spec?.project || '—')}<div class="secondary-cell">${esc(job.spec?.git_revision || '未记录')}</div></td><td>${esc(job.assigned_node || '待分配')}</td><td>${esc(resources.gpu_count ?? 0)} GPU · ${esc(resources.cpu_count ?? '—')} CPU</td><td>${pill(job.state)}</td><td>${date(job.created_at)}</td><td><div class="row-actions"><button class="small-button" data-job="${esc(job.job_id)}" data-job-action="logs">日志</button>${job.state==='queued'||job.state==='running'?`<button class="small-button" data-job="${esc(job.job_id)}" data-job-action="cancel">取消</button>`:''}${job.state==='failed'&&Number(resources.gpu_count)>0?`<button class="small-button" data-job="${esc(job.job_id)}" data-job-action="diagnose-oom">分析 OOM</button>`:''}${job.state==='failed'||job.state==='cancelled'?`<button class="small-button" data-job="${esc(job.job_id)}" data-job-action="retry">重新提交</button>`:''}</div></td></tr>`;
     }).join('');
     $('#overview-jobs').innerHTML = state.jobs.slice(0,5).map(job => `<div class="compact-item"><div><div class="compact-name">${esc(job.name)}</div><div class="compact-meta">${esc(job.assigned_node || '待分配')} · ${date(job.created_at)}</div></div>${pill(job.state)}</div>`).join('') || '<div class="empty">暂无任务</div>';
   }
@@ -551,11 +575,15 @@
       updateOomRetryButton();
     }
   }
-  async function refreshAll() {
+  async function refreshAll(forceClusterRefresh = false) {
     if (state.page === 'projects') void loadProject(true);
     if (state.busy) return; state.busy = true;
+    const previousClusterSample = newestClusterSample(state.nodes);
+    if (forceClusterRefresh) clusterRefreshToken += 1;
+    const currentClusterRefreshToken = clusterRefreshToken;
     try {
-      const results=await Promise.allSettled([api('/api/cluster'),api('/api/jobs?limit=100'),api('/api/assets?limit=100'),api('/api/cluster/nodes'),api('/api/storage/assets-summary')]);
+      const clusterPath = forceClusterRefresh ? '/api/cluster?refresh=true' : '/api/cluster';
+      const results=await Promise.allSettled([api(clusterPath),api('/api/jobs?limit=1000'),api('/api/assets?limit=100'),api('/api/cluster/nodes'),api('/api/storage/assets-summary')]);
       const errors=[];
       if(results[0].status==='fulfilled')state.nodes=results[0].value;else errors.push('服务器状态：'+results[0].reason.message);
       if(results[1].status==='fulfilled')state.jobs=results[1].value;else errors.push('任务列表：'+results[1].reason.message);
@@ -566,6 +594,7 @@
       if(state.page==='assets')void loadAssetsPage();
       $('#last-updated').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
       if(state.page==='cluster')void loadClusterHistory();
+      if(forceClusterRefresh)pollClusterRefresh(previousClusterSample,currentClusterRefreshToken);
       if(errors.length)toast(errors.join(' · '),true);
     } catch (error) { toast(error.message,true); }
     finally { state.busy=false; }
@@ -661,7 +690,7 @@
   });
   $('#history-node').addEventListener('change',()=>{lastHistoryRequest=0;void loadClusterHistory(true);});
   $('#history-hours').addEventListener('change',()=>{lastHistoryRequest=0;void loadClusterHistory(true);});
-  $('#disconnect').addEventListener('click',refreshAll);$('#refresh').addEventListener('click',refreshAll);
+  $('#disconnect').addEventListener('click',()=>refreshAll(true));$('#refresh').addEventListener('click',()=>refreshAll(true));
   $('#add-node-open').addEventListener('click',()=>{$('#node-form').reset();$('#node-form-error').textContent='';$('#node-dialog').showModal();});
   $('#close-node-dialog').addEventListener('click',()=>$('#node-dialog').close());$('#cancel-node-dialog').addEventListener('click',()=>$('#node-dialog').close());
   $('#cluster-configured-list').addEventListener('click',async event=>{const button=event.target.closest('[data-node-action]');if(!button)return;const id=button.dataset.nodeId;try{if(button.dataset.nodeAction==='remove')await api(`/api/cluster/nodes/${encodeURIComponent(id)}`,{method:'DELETE'},true);else await api(`/api/cluster/nodes/${encodeURIComponent(id)}/enable`,{method:'POST'},true);toast(button.dataset.nodeAction==='remove'?'服务器已停用':'服务器已启用');await refreshAll();}catch(error){toast(error.message,true);}});
@@ -727,6 +756,16 @@
       outputs: relativePaths(form.get('outputs')),
       cleanup_paths: relativePaths(form.get('cleanup_paths')),
     };
+    const rawSourceInputs = String(form.get('source_inputs') || '').trim();
+    if (rawSourceInputs) {
+      try {
+        body.source_inputs = JSON.parse(rawSourceInputs);
+        if (!Array.isArray(body.source_inputs)) throw new Error('输入位置必须是 JSON 数组');
+      } catch (error) {
+        $('#form-error').textContent = error.message;
+        return;
+      }
+    }
     const requiredEnvironment = String(form.get('required_environment') || '').trim();
     if (requiredEnvironment) body.required_environment = requiredEnvironment;
     const rawParameters = String(form.get('parameters') || '').trim();

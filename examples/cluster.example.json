@@ -17,6 +17,10 @@
       "managed_temporary_roots": [
         "/srv/scratch/tmp"
       ],
+      "asset_source_roots": [
+        "/srv/research/assets",
+        "/srv/research/archive"
+      ],
       "environments": {
         "frb-py310-cuda12": [
           "conda",
@@ -46,5 +50,6 @@
   },
   "scheduler": {
     "max_shared_gpu_utilization_percent": 50
-  }
+  },
+  "source_input_cleanup_timeout_seconds": 60
 }

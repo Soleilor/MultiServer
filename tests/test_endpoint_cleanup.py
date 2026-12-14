@@ -6,10 +6,30 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from multiserver.endpoint import capture_job_cleanup_manifest, cleanup_job_files, inspect_job_output, preview_archive_staging
+from multiserver.endpoint import capture_job_cleanup_manifest, cleanup_job_files, dispatch, inspect_job_output, preview_archive_staging
 
 
 class EndpointCleanupTests(unittest.TestCase):
+    def test_archive_staging_status_reports_remaining_upload_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = root / ".staging" / "run-1" / ("a" * 64)
+            stage.mkdir(parents=True)
+            manifest = {"version": 1, "run_id": "run-1", "metadata": {}, "files": [
+                {"path": "weights/model.pt", "bytes": 10, "sha256": "b" * 64},
+            ]}
+            (stage / ".expected.json").write_text(json.dumps(manifest, sort_keys=True))
+            output = stage / "weights" / "model.pt"
+            output.parent.mkdir()
+            output.write_bytes(b"123")
+
+            result = dispatch("archive_staging_status", {
+                "root": str(root), "run_id": "run-1", "stage_key": "a" * 64,
+                "manifest": manifest,
+            })
+
+        self.assertEqual(result, {"exists": True, "remaining_bytes": 7})
+
     def test_captures_weft_cleanup_manifest_for_exact_file(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
