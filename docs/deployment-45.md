@@ -1,10 +1,10 @@
 # MultiServer on node 45
 
-Latest deployed code: December 14, 2026, commit `dc083c2`.
+Latest deployed code: December 14, 2026, commit `7aa67de`.
 
 ## Current deployment
 
-The editable checkout at `/home/Liq/.local/share/multiserver/source` is clean at `dc083c2` on `codex/multiserver-v0`. The Python environment imports the package from that checkout. Before the December 14 placement-preflight update, affected API, CLI, MCP, queue and Dashboard files were backed up at `~/.local/share/multiserver/backups/pre-placement-preflight-20261214/`. Earlier snapshots are retained at `~/.local/share/multiserver/backups/source-pre-c563d6f-20261214/source` and `~/.local/share/multiserver/backups/source-pre-319e93a-20261214/source`. No dependencies changed.
+The editable checkout at `/home/Liq/.local/share/multiserver/source` is clean at `7aa67de` on `codex/multiserver-v0`. The Python environment imports the package from that checkout. Before the December 14 placement-preflight update, affected API, CLI, MCP, queue and Dashboard files were backed up at `~/.local/share/multiserver/backups/pre-placement-preflight-20261214/`. Earlier snapshots are retained at `~/.local/share/multiserver/backups/source-pre-c563d6f-20261214/source` and `~/.local/share/multiserver/backups/source-pre-319e93a-20261214/source`. No dependencies changed.
 
 On December 14, 2026, the Dashboard/API and scheduler updates were deployed while the queue had no queued or running jobs. The initial scheduler launch exposed a SQL binding-count error in cleanup retry selection. Commit `319e93a` corrected it, and the scheduler process remained alive on a subsequent check. API health returned `ok`; all eight configured nodes (198, 213, 36, 37, 39, 43, 45 and bed0) reported online. `/api/jobs?limit=1000` returned HTTP 200 in about 0.11 seconds. The cluster endpoint returns the latest cached telemetry immediately and refreshes node telemetry in the background. The live queue contains 93 cancelled, 61 failed and 145 succeeded records, with no queued or running tasks.
 
@@ -14,11 +14,19 @@ The Dashboard job-list routes now read SQLite without performing remote reconcil
 
 Commit `dc083c2` was deployed after confirming the production queue had no queued or running jobs. API health returned `ok`, the scheduler stayed active, and the live reconciliation-candidate query completed successfully. Cleanup of a per-job source-input cache no longer starts `fuser` once per file. The scheduler only requests this cleanup before worker launch or after a terminal job state. On node 43, all three affected terminal job records now show `source_input_cleanup_status=cleaned`; their task-specific cache directories are absent. The check found zero `lsof` and zero `fuser` processes. Their removed cache files totaled about 2.50 GiB by the earlier directory-size measurements. Node 43 still reports 91 GiB free on `/home`.
 
+## Worker output cleanup and recovered archive — December 14, 2026
+
+Commit `7aa67de` was deployed with no queued or running jobs. Task output cleanup no longer starts `lsof` or `fuser` for each output file. It still requires a succeeded task, verified archival, no active job references, exact path containment, matching device/inode/size/mtime, single-link ownership, and the archived SHA-256. Node 43 had zero `lsof` and `fuser` processes after cleanup.
+
+The scheduler had marked job `1ff13fa2-bd8f-402a-adcc-3f117807343e`'s declared output paths absent because its command wrote them beneath `/tmp/v43_neighborhood_local16_r3/`. The four files were recovered into archive run `job-1ff13fa2-bd8f-402a-adcc-3f117807343e-path-recovery` on node 37, preserving the declared relative names. The archive manifest and all four registry records were verified. The checkpoint is 399,753,359 bytes and has a verified backup. Exact worker copies were deleted with recorded SHA-256 values; the production job now reports archive `uploaded` and cleanup `cleaned`.
+
+Job `aa31bf92-f8c7-4ea0-9e09-2b274fd6005f` remains incomplete because `v43_runs/e04-l1-pool-v1/preflight/audit.json` is absent at its declared execution path. Seven other files are verified in supplemental run `job-aa31bf92-f8c7-4ea0-9e09-2b274fd6005f-recovered` on node 37, totaling 183,258,430 bytes. The original job's archive status was `uploading` at the latest check.
+
 ## Remaining workflow gaps
 
 Commit `34fe1ec` adds `source_workspace` staging through REST, MCP, CLI and the Dashboard. An isolated task from a temporary Git repository on node 37 ran on node 45, observed its pinned commit, archived a declared result with a verified SHA-256, and removed the worker cache. The source directory was confirmed present before its temporary fixture was removed after the run. Node 45's Node.js runtime is too old for the Dashboard script's existing syntax, so JavaScript syntax was checked locally. The live page and API health endpoint were verified after restart.
 
-The archive failover implementation is deployed in code, but the private node 45 configuration currently has only the primary `storage.root` and no `fallbacks`. Publication failover to the node 37 archive is therefore not enabled. The existing archive root and asset locations remain unchanged.
+The private node 45 configuration uses `/home/Liq/MultiServer-archive` as its primary root and node 37 `/home/Liq/Code/ResearchHub-archive/MultiServer/artifacts` as a fallback. Both preserve 300 GiB of free space. At the December 14 recovery, node 45 had about 149 GiB available and node 37 about 999 GiB, so the verified supplemental archive was published to node 37. Existing asset paths were not moved.
 
 ## Previous deployment notes before 319e93a
 
