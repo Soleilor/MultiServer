@@ -231,8 +231,10 @@ def create_app(config_path=None, queue=None):
     @app.get("/api/jobs")
     def list_jobs(state: Optional[str] = None, limit: int = 100, project_id: Optional[str] = None):
         try:
-            jobs = job_queue.list(state=state, limit=limit, project_id=project_id)
-            return [refresh_job(config, job_queue, job, password=ssh_password) for job in jobs]
+            # Queue reads must remain local and side-effect free. Remote worker
+            # reconciliation belongs to the scheduler, otherwise one stale
+            # cleanup SSH request can block the entire Dashboard job list.
+            return job_queue.list(state=state, limit=limit, project_id=project_id)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
@@ -339,7 +341,7 @@ def create_app(config_path=None, queue=None):
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id):
         try:
-            return refresh_job(config, job_queue, job_queue.get(job_id), password=ssh_password)
+            return job_queue.get(job_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 

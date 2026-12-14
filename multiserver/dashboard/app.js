@@ -555,7 +555,7 @@
     if (state.page === 'projects') void loadProject(true);
     if (state.busy) return; state.busy = true;
     try {
-      const results=await Promise.allSettled([api('/api/cluster'),api('/api/jobs?limit=100'),api('/api/assets?limit=100'),api('/api/cluster/nodes'),api('/api/storage/assets-summary')]);
+      const results=await Promise.allSettled([api('/api/cluster'),api('/api/jobs?limit=1000'),api('/api/assets?limit=100'),api('/api/cluster/nodes'),api('/api/storage/assets-summary')]);
       const errors=[];
       if(results[0].status==='fulfilled')state.nodes=results[0].value;else errors.push('服务器状态：'+results[0].reason.message);
       if(results[1].status==='fulfilled')state.jobs=results[1].value;else errors.push('任务列表：'+results[1].reason.message);
