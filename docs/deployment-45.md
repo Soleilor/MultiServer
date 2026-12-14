@@ -303,7 +303,7 @@ On December 14, 2026, commit `1ac6bf4` removed the live control host address fro
 
 ## Scheduler rollout and concurrent cancellations
 
-On December 14, 2026, scheduler source `faa2ee1` was installed and only the scheduler tmux session was restarted. During this rollout, four node 45 jobs transitioned from running to cancelled, and one queued job was cancelled. The four Worker state files report exit code `-15`; the API log records matching `POST /api/jobs/{job_id}/cancel` requests from `10.10.0.45`. The rollout session issued GET status requests and no cancel requests. Current API logs do not identify the local client process that made those POST requests, so their origin and relationship to the rollout remain unresolved. The cancelled attempts were left unchanged and were not retried.
+On December 14, 2026, four node 45 jobs and one queued job were cancelled at 15:17:17 CST. Their Worker state files report exit code `-15`; the API log records matching `POST /api/jobs/{job_id}/cancel` requests from `10.10.0.45`. Scheduler source `faa2ee1` was installed and only the scheduler tmux session was restarted at 15:17:55 CST, after these requests. The rollout session issued GET status requests and no cancel requests. Current API logs do not identify the local client process that made those POST requests. The cancelled attempts were left unchanged and were not retried.
 
 ## Server path inputs
 
