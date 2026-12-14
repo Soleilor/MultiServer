@@ -14,7 +14,6 @@ The canonical root is `/home/Liq/MultiServer-archive`, owned by `liq:cvlab`, mod
 
 ## Remaining storage checks
 
-- No independent backup target has been tested or configured.
 - The free-space observation is a filesystem-level snapshot, not reserved capacity.
 - Multi-node connectivity to node 45 currently depends on each node's own SSH credentials. A read-only probe from worker nodes did not find non-interactive key access.
 - The store is appropriate for selected artifacts only. The full 2.1 TB node 37 project tree cannot fit in the observed 1.79 TB free space.
@@ -23,6 +22,6 @@ Until an independent backup is validated, irreplaceable raw data, unique checkpo
 
 ## Independent backup node
 
-Node 36 `/home` has about 529 GB available and accepts writes as `liq`. An 8 MiB payload was sent from node 45 to `/home/Liq/MultiServer-backup` and its SHA-256 was verified. The test file was removed. MultiServer is configured to back up checkpoint assets and assets marked `critical` or `publication` to this node. It enforces a 100 GiB minimum free-space reserve and marks backup status verified only after the destination checksum matches. Ordinary artifacts are not copied by default.
+Node 36 `/home` has about 529 GB available and accepts writes as `liq`. An 8 MiB payload was sent from node 45 to `/home/Liq/MultiServer-backup` and its SHA-256 was verified. The test file was removed. A separate live checkpoint smoke artifact from job `f97815f7-6219-4b98-b13b-a5c2bc37fd38` was found on both node 45 and node 36. The registry SHA-256 matched the primary file and the backup file. MultiServer is configured to back up checkpoint assets and assets marked `critical` or `publication` to this node. It enforces a 100 GiB minimum free-space reserve and marks backup status verified only after the destination checksum matches. Ordinary artifacts are not copied by default.
 
 The full 620 GB historical archive cannot fit on node 36's current free space while respecting that reserve. The backup root is a selected-artifact target, not a full mirror.

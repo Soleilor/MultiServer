@@ -1,0 +1,469 @@
+diff --git a/cmd/researchhub_cleanup.go b/cmd/researchhub_cleanup.go
+new file mode 100644
+index 00000000..0367dc93
+--- /dev/null
++++ b/cmd/researchhub_cleanup.go
+@@ -0,0 +1,399 @@
++package cmd
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"path"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/osteele/weft/internal/db"
++	"github.com/osteele/weft/internal/session"
++	"github.com/osteele/weft/internal/ssh"
++	"github.com/spf13/cobra"
++)
++
++const researchHubCleanupAPIVersion = "weft.researchhub.cleanup.v1"
++
++type researchHubCleanupCandidate struct {
++	Kind        string `json:"kind"`
++	Host        string `json:"host"`
++	SessionName string `json:"session_name,omitempty"`
++	JobID       int64  `json:"job_id,omitempty"`
++	Path        string `json:"path,omitempty"`
++	Device      uint64 `json:"device,omitempty"`
++	Inode       uint64 `json:"inode,omitempty"`
++	SizeBytes   int64  `json:"size_bytes,omitempty"`
++	MtimeNanos  int64  `json:"mtime_nanos,omitempty"`
++	FinishedAt  int64  `json:"finished_at,omitempty"`
++}
++
++type researchHubCleanupManifest struct {
++	APIVersion    string                        `json:"api_version"`
++	Host          string                        `json:"host"`
++	RetentionDays int                           `json:"retention_days"`
++	CutoffUnix    int64                         `json:"cutoff_unix"`
++	Candidates    []researchHubCleanupCandidate `json:"candidates"`
++}
++
++type researchHubCleanupResult struct {
++	Candidate     researchHubCleanupCandidate `json:"candidate"`
++	Deleted       bool                        `json:"deleted"`
++	AlreadyAbsent bool                        `json:"already_absent,omitempty"`
++	Error         string                      `json:"error,omitempty"`
++}
++
++var researchHubCleanupCmd = &cobra.Command{
++	Use:   "researchhub-cleanup",
++	Short: "Preview and apply an exact, revalidated ResearchHub cleanup manifest",
++}
++
++var researchHubCleanupPreviewCmd = &cobra.Command{
++	Use:  "preview host",
++	Args: cobra.ExactArgs(1),
++	RunE: runResearchHubCleanupPreview,
++}
++
++var researchHubCleanupApplyCmd = &cobra.Command{
++	Use:  "apply host manifest.json",
++	Args: cobra.ExactArgs(2),
++	RunE: runResearchHubCleanupApply,
++}
++
++var researchHubCleanupRetentionDays int
++
++func init() {
++	researchHubCleanupPreviewCmd.Flags().IntVar(&researchHubCleanupRetentionDays, "older-than", 30, "Only include logs older than N days")
++	researchHubCleanupCmd.AddCommand(researchHubCleanupPreviewCmd, researchHubCleanupApplyCmd)
++	rootCmd.AddCommand(researchHubCleanupCmd)
++}
++
++func runResearchHubCleanupPreview(cmd *cobra.Command, args []string) error {
++	if researchHubCleanupRetentionDays < 1 {
++		return errors.New("--older-than must be at least one day")
++	}
++	host := args[0]
++	now := time.Now()
++	cutoff := now.Add(-time.Duration(researchHubCleanupRetentionDays) * 24 * time.Hour)
++	manifest := researchHubCleanupManifest{
++		APIVersion: researchHubCleanupAPIVersion, Host: host,
++		RetentionDays: researchHubCleanupRetentionDays, CutoffUnix: cutoff.Unix(),
++		Candidates: make([]researchHubCleanupCandidate, 0),
++	}
++
++	sessions, err := researchHubFinishedSessions(host, cutoff)
++	if err != nil {
++		return err
++	}
++	manifest.Candidates = append(manifest.Candidates, sessions...)
++	logs, err := researchHubOldLogs(host, cutoff)
++	if err != nil {
++		return err
++	}
++	manifest.Candidates = append(manifest.Candidates, logs...)
++	return json.NewEncoder(cmd.OutOrStdout()).Encode(manifest)
++}
++
++func researchHubFinishedSessions(host string, cutoff time.Time) ([]researchHubCleanupCandidate, error) {
++	database, err := db.Open()
++	if err != nil {
++		return nil, fmt.Errorf("open Weft database: %w", err)
++	}
++	defer database.Close()
++	sessions, err := ssh.TmuxListSessions(host)
++	if err != nil {
++		return nil, err
++	}
++	var candidates []researchHubCleanupCandidate
++	for _, name := range sessions {
++		var job *db.Job
++		if strings.HasPrefix(name, "rj-") {
++			jobID, parseErr := strconv.ParseInt(strings.TrimPrefix(name, "rj-"), 10, 64)
++			if parseErr != nil {
++				continue
++			}
++			job, err = db.GetJobByID(database, jobID)
++		} else {
++			job, err = db.GetJob(database, host, name)
++		}
++		if err != nil {
++			return nil, fmt.Errorf("read session record %q: %w", name, err)
++		}
++		if job == nil || !researchHubSessionRecordMatches(name, job) {
++			continue
++		}
++		if job.EndTime == nil || *job.EndTime > cutoff.Unix() || !researchHubTerminalStatus(job.Status) {
++			continue
++		}
++		finished, err := researchHubSessionFinished(host, name, job)
++		if err != nil {
++			return nil, err
++		}
++		if finished {
++			candidates = append(candidates, researchHubCleanupCandidate{
++				Kind: "session", Host: host, SessionName: name, JobID: job.ID,
++				FinishedAt: *job.EndTime,
++			})
++		}
++	}
++	return candidates, nil
++}
++
++func researchHubSessionRecordMatches(name string, job *db.Job) bool {
++	return name == job.SessionName || name == session.TmuxSessionName(job.ID)
++}
++
++func researchHubTerminalStatus(status string) bool {
++	switch strings.ToLower(strings.TrimSpace(status)) {
++	case "completed", "succeeded", "failed", "cancelled", "canceled":
++		return true
++	default:
++		return false
++	}
++}
++
++func researchHubSessionFinished(host, name string, job *db.Job) (bool, error) {
++	status, err := ssh.ReadRemoteFile(host, session.JobStatusFile(job.ID, job.StartTime, job.SessionName))
++	if err != nil {
++		return false, fmt.Errorf("read status for %q: %w", name, err)
++	}
++	command, err := ssh.GetTmuxPaneCurrentCommand(host, name)
++	if err != nil {
++		return false, fmt.Errorf("read foreground command for %q: %w", name, err)
++	}
++	dead, err := ssh.GetTmuxPaneDead(host, name)
++	if err != nil {
++		return false, fmt.Errorf("read pane state for %q: %w", name, err)
++	}
++	pid, err := ssh.GetTmuxPanePID(host, name)
++	if err != nil {
++		return false, fmt.Errorf("read pane pid for %q: %w", name, err)
++	}
++	children, err := ssh.HasChildProcesses(host, pid)
++	if err != nil {
++		return false, fmt.Errorf("inspect pane children for %q: %w", name, err)
++	}
++	return isFinishedSession(true, status, command, dead, children), nil
++}
++
++func researchHubOldLogs(host string, cutoff time.Time) ([]researchHubCleanupCandidate, error) {
++	findCommands := []string{
++		"find /tmp -maxdepth 1 -type f -name 'tmux-*.*.log' -not -newermt " + shellQuote(cutoff.Format("2006-01-02 15:04:05")) + " -print0 2>/dev/null || true",
++		"find ~/.cache/weft/logs -maxdepth 1 -type f -not -newermt " + shellQuote(cutoff.Format("2006-01-02 15:04:05")) + " -print0 2>/dev/null || true",
++	}
++	var candidates []researchHubCleanupCandidate
++	seen := map[string]bool{}
++	for _, command := range findCommands {
++		stdout, _, err := ssh.Run(host, command)
++		if err != nil {
++			return nil, fmt.Errorf("list old Weft logs: %w", err)
++		}
++		for _, file := range strings.Split(stdout, "\x00") {
++			if file == "" || seen[file] {
++				continue
++			}
++			seen[file] = true
++			metadata, err := researchHubLogMetadata(host, file)
++			if err != nil {
++				return nil, err
++			}
++			open, err := researchHubLogIsOpen(host, file)
++			if err != nil {
++				return nil, err
++			}
++			if open {
++				continue
++			}
++			if metadata.MtimeNanos > cutoff.UnixNano() {
++				continue
++			}
++			candidates = append(candidates, metadata)
++		}
++	}
++	return candidates, nil
++}
++
++func researchHubLogMetadata(host, file string) (researchHubCleanupCandidate, error) {
++	if !researchHubAllowedLogPath(file) {
++		return researchHubCleanupCandidate{}, fmt.Errorf("Weft log path outside supported roots: %q", file)
++	}
++	command := "stat -c '%d %i %s %y' -- " + shellQuote(file)
++	stdout, _, err := ssh.Run(host, command)
++	if err != nil {
++		return researchHubCleanupCandidate{}, fmt.Errorf("stat Weft log %q: %w", path.Base(file), err)
++	}
++	fields := strings.Fields(stdout)
++	if len(fields) != 5 {
++		return researchHubCleanupCandidate{}, fmt.Errorf("unexpected stat response for Weft log %q", path.Base(file))
++	}
++	device, err := strconv.ParseUint(fields[0], 10, 64)
++	if err != nil {
++		return researchHubCleanupCandidate{}, err
++	}
++	inode, err := strconv.ParseUint(fields[1], 10, 64)
++	if err != nil {
++		return researchHubCleanupCandidate{}, err
++	}
++	size, err := strconv.ParseInt(fields[2], 10, 64)
++	if err != nil {
++		return researchHubCleanupCandidate{}, err
++	}
++	mtime, err := time.Parse("2006-01-02 15:04:05.999999999 -0700", fields[3]+" "+fields[4])
++	if err != nil {
++		return researchHubCleanupCandidate{}, err
++	}
++	return researchHubCleanupCandidate{
++		Kind: "log", Host: host, Path: file, Device: device,
++		Inode: inode, SizeBytes: size, MtimeNanos: mtime.UnixNano(),
++	}, nil
++}
++
++func researchHubAllowedLogPath(file string) bool {
++	if path.Clean(file) != file {
++		return false
++	}
++	if path.Dir(file) == "/tmp" && strings.HasPrefix(path.Base(file), "tmux-") && strings.HasSuffix(file, ".log") {
++		return true
++	}
++	parts := strings.Split(strings.TrimPrefix(file, "/"), "/")
++	return len(parts) == 6 && parts[0] == "home" && parts[1] != "" &&
++		parts[2] == ".cache" && parts[3] == "weft" && parts[4] == "logs" && parts[5] != ""
++}
++
++func researchHubLogIsOpen(host, file string) (bool, error) {
++	command := "if ! command -v fuser >/dev/null 2>&1; then exit 127; fi; fuser -- " + shellQuote(file) + " >/dev/null 2>&1 && echo OPEN || echo CLOSED"
++	stdout, _, err := ssh.Run(host, command)
++	if err != nil {
++		return false, fmt.Errorf("cannot verify Weft log is closed: %s", path.Base(file))
++	}
++	value := strings.TrimSpace(stdout)
++	if value == "OPEN" {
++		return true, nil
++	}
++	if value != "CLOSED" {
++		return false, fmt.Errorf("unexpected open-file response for Weft log %q", path.Base(file))
++	}
++	return false, nil
++}
++
++func runResearchHubCleanupApply(cmd *cobra.Command, args []string) error {
++	host := args[0]
++	manifestBytes, err := os.ReadFile(args[1])
++	if err != nil {
++		return err
++	}
++	var manifest researchHubCleanupManifest
++	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
++		return fmt.Errorf("read cleanup manifest: %w", err)
++	}
++	if manifest.APIVersion != researchHubCleanupAPIVersion || manifest.Host != host || manifest.RetentionDays < 1 || manifest.CutoffUnix <= 0 {
++		return errors.New("invalid ResearchHub cleanup manifest header")
++	}
++	results := make([]researchHubCleanupResult, 0, len(manifest.Candidates))
++	seen := map[string]bool{}
++	for _, candidate := range manifest.Candidates {
++		if candidate.Host != host {
++			return errors.New("cleanup candidate host differs from manifest host")
++		}
++		key := candidate.Kind + "\x00" + candidate.SessionName + "\x00" + candidate.Path
++		if seen[key] {
++			return errors.New("cleanup manifest contains duplicate candidates")
++		}
++		seen[key] = true
++		result := researchHubCleanupResult{Candidate: candidate}
++		if candidate.Kind == "session" {
++			result.AlreadyAbsent, result.Error = researchHubApplySession(host, candidate, time.Unix(manifest.CutoffUnix, 0))
++		} else if candidate.Kind == "log" {
++			result.AlreadyAbsent, result.Error = researchHubApplyLog(host, candidate, time.Unix(manifest.CutoffUnix, 0))
++		} else {
++			result.Error = "unknown cleanup candidate kind"
++		}
++		result.Deleted = result.Error == ""
++		results = append(results, result)
++	}
++	return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]interface{}{
++		"api_version": researchHubCleanupAPIVersion,
++		"host":        host,
++		"results":     results,
++	})
++}
++
++func researchHubApplySession(host string, candidate researchHubCleanupCandidate, cutoff time.Time) (bool, string) {
++	sessions, err := ssh.TmuxListSessions(host)
++	if err != nil {
++		return false, err.Error()
++	}
++	present := false
++	for _, name := range sessions {
++		if name == candidate.SessionName {
++			present = true
++			break
++		}
++	}
++	if !present {
++		return true, ""
++	}
++	database, err := db.Open()
++	if err != nil {
++		return false, err.Error()
++	}
++	defer database.Close()
++	job, err := db.GetJobByID(database, candidate.JobID)
++	if err != nil || job == nil || !researchHubSessionRecordMatches(candidate.SessionName, job) {
++		return false, "tracked job no longer matches this session"
++	}
++	if job.EndTime == nil || *job.EndTime != candidate.FinishedAt || *job.EndTime > cutoff.Unix() || !researchHubTerminalStatus(job.Status) {
++		return false, "job is no longer eligible under the retention policy"
++	}
++	finished, err := researchHubSessionFinished(host, candidate.SessionName, job)
++	if err != nil {
++		return false, err.Error()
++	}
++	if !finished {
++		return false, "session is no longer finished"
++	}
++	if err := ssh.TmuxKillSession(host, candidate.SessionName); err != nil {
++		sessions, listErr := ssh.TmuxListSessions(host)
++		if listErr == nil {
++			for _, name := range sessions {
++				if name == candidate.SessionName {
++					return false, err.Error()
++				}
++			}
++			return true, ""
++		}
++		return false, err.Error()
++	}
++	return false, ""
++}
++
++func researchHubApplyLog(host string, candidate researchHubCleanupCandidate, cutoff time.Time) (bool, string) {
++	if !researchHubAllowedLogPath(candidate.Path) {
++		return false, "log path is outside supported roots"
++	}
++	python := "import os, stat, subprocess, sys; p=sys.argv[1]; " +
++		"s=os.lstat(p) if os.path.lexists(p) else None; " +
++		"(print('ALREADY_ABSENT'),sys.exit(0)) if s is None else None; " +
++		"assert stat.S_ISREG(s.st_mode) and not os.path.islink(p); " +
++		"assert (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns)==tuple(map(int,sys.argv[2:6])), 'log identity changed since preview'; " +
++		"assert s.st_mtime_ns<=int(sys.argv[6]), 'log is younger than retention cutoff'; " +
++		"r=subprocess.run(['fuser','--',p],stdout=subprocess.PIPE,stderr=subprocess.PIPE); " +
++		"assert r.returncode==1, 'open or unable to inspect file'; os.unlink(p); print('DELETED')"
++	command := "python3 -c " + shellQuote(python) + " " + shellQuote(candidate.Path) +
++		fmt.Sprintf(" %d %d %d %d %d", candidate.Device, candidate.Inode, candidate.SizeBytes, candidate.MtimeNanos, cutoff.UnixNano())
++	stdout, stderr, err := ssh.Run(host, command)
++	if err != nil {
++		return false, strings.TrimSpace(stderr)
++	}
++	switch strings.TrimSpace(stdout) {
++	case "DELETED":
++		return false, ""
++	case "ALREADY_ABSENT":
++		return true, ""
++	default:
++		return false, "worker did not confirm exact log deletion"
++	}
++}
+diff --git a/cmd/researchhub_cleanup_test.go b/cmd/researchhub_cleanup_test.go
+new file mode 100644
+index 00000000..791b1892
+--- /dev/null
++++ b/cmd/researchhub_cleanup_test.go
+@@ -0,0 +1,58 @@
++package cmd
++
++import (
++	"encoding/json"
++	"testing"
++)
++
++func TestResearchHubTerminalStatus(t *testing.T) {
++	for _, status := range []string{"completed", "succeeded", "failed", "canceled", "cancelled"} {
++		if !researchHubTerminalStatus(status) {
++			t.Errorf("researchHubTerminalStatus(%q) = false, want true", status)
++		}
++	}
++	for _, status := range []string{"", "queued", "running", "paused"} {
++		if researchHubTerminalStatus(status) {
++			t.Errorf("researchHubTerminalStatus(%q) = true, want false", status)
++		}
++	}
++}
++
++func TestResearchHubAllowedLogPath(t *testing.T) {
++	tests := []struct {
++		path string
++		want bool
++	}{
++		{path: "/tmp/tmux-rj-42.20261201-120000.log", want: true},
++		{path: "/home/Liq/.cache/weft/logs/job-42.log", want: true},
++		{path: "/tmp/other.log", want: false},
++		{path: "/home/Liq/.cache/weft/logs/../secrets", want: false},
++		{path: "/home/Liq/.cache/other/logs/file", want: false},
++	}
++	for _, test := range tests {
++		if got := researchHubAllowedLogPath(test.path); got != test.want {
++			t.Errorf("researchHubAllowedLogPath(%q) = %t, want %t", test.path, got, test.want)
++		}
++	}
++}
++
++func TestResearchHubCleanupManifestEncodesEmptyCandidatesAsArray(t *testing.T) {
++	manifest := researchHubCleanupManifest{
++		APIVersion:    researchHubCleanupAPIVersion,
++		Host:          "worker",
++		RetentionDays: 30,
++		CutoffUnix:    1,
++		Candidates:    make([]researchHubCleanupCandidate, 0),
++	}
++	encoded, err := json.Marshal(manifest)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var decoded map[string]interface{}
++	if err := json.Unmarshal(encoded, &decoded); err != nil {
++		t.Fatal(err)
++	}
++	if candidates, ok := decoded["candidates"].([]interface{}); !ok || len(candidates) != 0 {
++		t.Fatalf("candidates = %#v, want an empty JSON array", decoded["candidates"])
++	}
++}
