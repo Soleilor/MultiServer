@@ -23,6 +23,9 @@ from .sweeps import expand_parameter_sweep, sweep_status
 from .node_registry import ActiveNodeJobsError, NodeAlreadyExistsError, NodeRegistry
 from .source_inputs import resolve_source_inputs
 from .placement import placement_report
+from .source_workspace import resolve_source_workspace
+from .file_index import FileIndex, configured_index_roots, scan_configured_roots
+from .file_requirements import resolve_file_requirements
 
 
 class SourceInputLocation(BaseModel):
@@ -34,11 +37,20 @@ class SourceInputLocation(BaseModel):
     path: StrictStr
 
 
+class SourceWorkspaceLocation(BaseModel):
+    class Config:
+        extra = "forbid"
+
+    node_id: Optional[StrictStr] = None
+    path: StrictStr
+
+
 class JobSubmission(BaseModel):
     name: str
     priority: StrictInt = Field(default=0, ge=-1000, le=1000)
     command: list[str]
-    working_directory: str
+    working_directory: Optional[StrictStr] = None
+    source_workspace: Optional[Union[StrictStr, SourceWorkspaceLocation]] = None
     env: dict[str, str] = Field(default_factory=dict)
     resources: dict = Field(default_factory=dict)
     project: Optional[str] = None
@@ -49,6 +61,7 @@ class JobSubmission(BaseModel):
     parameters: dict = Field(default_factory=dict)
     inputs: list[str] = Field(default_factory=list)
     input_requirements: list[dict] = Field(default_factory=list)
+    file_requirements: list[dict] = Field(default_factory=list)
     source_inputs: list[Union[StrictStr, SourceInputLocation]] = Field(default_factory=list)
     outputs: list[str] = Field(default_factory=list)
     cleanup_paths: list[str] = Field(default_factory=list)
@@ -93,6 +106,7 @@ class NodeRegistration(BaseModel):
     weft_host: Optional[str] = None
     managed_temporary_roots: list[str] = Field(default_factory=list)
     asset_source_roots: list[str] = Field(default_factory=list)
+    file_index_roots: list[str] = Field(default_factory=list)
     environments: dict[StrictStr, list[StrictStr]] = Field(default_factory=dict)
 
 
@@ -111,6 +125,16 @@ class CleanupApproval(BaseModel):
     confirmation: str
 
 
+def _run_file_index_scan(index, config, password, node_id, root_path):
+    try:
+        scan_configured_roots(
+            index, config, node_id=node_id, root_path=root_path, password=password,
+        )
+    except Exception:
+        # Each root records its own failure while retaining the last complete index.
+        return
+
+
 def create_app(config_path=None, queue=None):
     path = Path(config_path or os.environ.get("MULTISERVER_CONFIG", ""))
     if not str(path):
@@ -122,6 +146,11 @@ def create_app(config_path=None, queue=None):
     )
     job_queue = queue or JobQueue(database)
     registry = AssetRegistry(database)
+    file_index = FileIndex(database)
+    file_index.recover_incomplete_scans()
+    configured_roots = configured_index_roots(config)
+    for root in configured_roots:
+        file_index.register_root(root["node_id"], root["root_path"])
     project_registry = ProjectRegistry(database)
     node_registry = NodeRegistry(path, database)
     ssh_password = os.environ.get("MULTISERVER_SSH_PASSWORD")
@@ -135,6 +164,7 @@ def create_app(config_path=None, queue=None):
     app.state.config = config
     app.state.queue = job_queue
     app.state.assets = registry
+    app.state.file_index = file_index
     app.state.projects = project_registry
     app.state.cleanup = cleanup
     cluster_cache = {}
@@ -347,6 +377,85 @@ def create_app(config_path=None, queue=None):
     def get_registered_asset_storage_summary():
         return registry.storage_summary()
 
+    @app.get("/api/storage/index/roots")
+    def get_file_index_roots(node_id: Optional[str] = None):
+        configured = configured_index_roots(config)
+        if node_id is not None:
+            configured = [root for root in configured if root["node_id"] == node_id]
+        indexed = {
+            (item["node_id"], item["root_path"]): item
+            for item in file_index.roots(node_id=node_id)
+        }
+        results = []
+        for root in configured:
+            status = indexed.get((root["node_id"], root["root_path"]), {})
+            results.append({
+                "node_id": root["node_id"], "root_path": root["root_path"],
+                "source": root["source"], "scan_status": status.get("scan_status", "never_scanned"),
+                "scan_started_at": status.get("scan_started_at"),
+                "scan_completed_at": status.get("scan_completed_at"),
+                "last_updated_at": status.get("last_updated_at"),
+                "indexed_entries": status.get("indexed_entries", 0),
+                "scan_error": status.get("scan_error"),
+            })
+        return results
+
+    @app.get("/api/storage/index/search")
+    def search_file_index(
+        query: Optional[str] = None,
+        node_id: Optional[str] = None,
+        filename: Optional[str] = None,
+        path: Optional[str] = None,
+        kind: Optional[str] = None,
+        min_size: Optional[int] = Query(default=None, ge=0),
+        max_size: Optional[int] = Query(default=None, ge=0),
+        limit: int = Query(default=100, ge=1, le=1000),
+        offset: int = Query(default=0, ge=0),
+    ):
+        try:
+            return file_index.search(
+                query=query, node_id=node_id, filename=filename, path=path,
+                kind=kind, min_size=min_size, max_size=max_size,
+                limit=limit, offset=offset,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.post("/api/storage/index/scan", status_code=202)
+    def start_file_index_scan(node_id: Optional[str] = None, root_path: Optional[str] = None):
+        roots = configured_index_roots(config)
+        selected = roots
+        if node_id is not None:
+            selected = [root for root in selected if root["node_id"] == node_id]
+        if root_path is not None:
+            selected = [root for root in selected if root["root_path"] == root_path]
+        if not selected:
+            raise HTTPException(status_code=422, detail="No configured file-index roots match this request")
+        active = {
+            (item["node_id"], item["root_path"])
+            for item in file_index.roots()
+            if item["scan_status"] == "scanning"
+        }
+        conflicts = [
+            root for root in selected
+            if (root["node_id"], root["root_path"]) in active
+        ]
+        if conflicts:
+            raise HTTPException(status_code=409, detail={
+                "message": "A scan is already running for one or more selected roots",
+                "roots": [{"node_id": item["node_id"], "root_path": item["root_path"]} for item in conflicts],
+            })
+        thread = threading.Thread(
+            target=_run_file_index_scan,
+            args=(file_index, config, ssh_password, node_id, root_path),
+            daemon=True,
+        )
+        thread.start()
+        return {"status": "started", "root_count": len(selected), "roots": [
+            {"node_id": item["node_id"], "root_path": item["root_path"]}
+            for item in selected
+        ]}
+
     @app.get("/api/assets")
     def search_assets(
         query: Optional[str] = None,
@@ -410,8 +519,10 @@ def create_app(config_path=None, queue=None):
     def submit_job(submission: JobSubmission):
         values = submission.model_dump() if hasattr(submission, "model_dump") else submission.dict()
         try:
+            values = resolve_file_requirements(values, file_index, config)
             values = resolve_job_inputs(values, registry)
             values = resolve_source_inputs(values, config, password=ssh_password)
+            values = resolve_source_workspace(values, config, password=ssh_password)
             report = current_placement(values)
             if report["status"] == "impossible":
                 raise HTTPException(status_code=422, detail={
@@ -438,8 +549,10 @@ def create_app(config_path=None, queue=None):
     def submit_parameter_sweep(submission: ParameterSweepSubmission):
         values = submission.model_dump() if hasattr(submission, "model_dump") else submission.dict()
         try:
+            values = resolve_file_requirements(values, file_index, config)
             values = resolve_job_inputs(values, registry)
             values = resolve_source_inputs(values, config, password=ssh_password)
+            values = resolve_source_workspace(values, config, password=ssh_password)
             sweep_id, specifications = expand_parameter_sweep(values)
             report = current_placement(values)
             if report["status"] == "impossible":

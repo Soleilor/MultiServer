@@ -36,7 +36,10 @@ class EndpointSourceInputTests(unittest.TestCase):
                 result = resolve_source_path({
                     "path": str(source), "allowed_roots": [str(root)],
                 })
-            self.assertEqual(result, {"kind": "directory", "path": str(source)})
+            self.assertEqual(result["kind"], "directory")
+            self.assertEqual(result["path"], str(source))
+            self.assertIsNone(result["size_bytes"])
+            self.assertIsInstance(result["mtime_ns"], int)
 
     def test_job_input_cache_is_scoped_to_job_and_removed_only_afterward(self):
         with tempfile.TemporaryDirectory() as directory:

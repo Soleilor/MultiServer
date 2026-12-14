@@ -1,0 +1,14 @@
+name: frb-evaluation
+project: frb-v42
+source_workspace:
+  path: /home/liq/Code/FRB信号检测
+  node_id: "37" # optional when the path resolves to exactly one node
+git_revision: 0123456789abcdef0123456789abcdef01234567
+command: [python, train.py, --config, configs/eval.yaml]
+source_inputs:
+  - name: events
+    path: /home/liq/Code/ResearchHub-archive/FRB/events-v4.h5
+outputs: [metrics.json, checkpoint.pt]
+resources:
+  gpu_count: 1
+  cpu_count: 4

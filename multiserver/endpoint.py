@@ -634,12 +634,40 @@ def launch_job(data):
         return existing
     source_snapshot = None
     execution_cwd = cwd
-    if source_revision is not None:
+    managed_source_snapshot = False
+    prepared_snapshot_path = data.get("prepared_source_snapshot_path")
+    if prepared_snapshot_path is not None:
+        if source_revision is None:
+            raise ValueError("A prepared source workspace requires git_revision")
+        cache_root = Path(data["worker_asset_cache"]).expanduser()
+        expected_root = cache_root / "source-inputs" / job_id / "workspace" / job_id
+        prepared_root = Path(prepared_snapshot_path).expanduser()
+        if (prepared_root != expected_root or prepared_root.is_symlink()
+                or not prepared_root.is_dir() or prepared_root.resolve(strict=True) != prepared_root):
+            raise ValueError("Prepared source workspace is outside the per-job worker cache")
+        marker = prepared_root / ".multiserver-source.json"
+        if marker.is_symlink() or not marker.is_file():
+            raise ValueError("Prepared source workspace metadata is missing")
+        metadata = json.loads(marker.read_text())
+        if metadata.get("revision", "").lower() != source_revision.lower():
+            raise ValueError("Prepared source workspace has a different Git revision")
+        try:
+            cwd.relative_to(prepared_root)
+        except ValueError as exc:
+            raise ValueError("Job working directory is outside the prepared source workspace") from exc
+        source_snapshot = {
+            "snapshot_root": str(prepared_root),
+            "working_directory": str(cwd),
+            "revision": source_revision,
+        }
+        execution_cwd = cwd
+    elif source_revision is not None:
         source_snapshot = create_git_snapshot({
             "job_id": job_id, "working_directory": str(cwd),
             "git_revision": source_revision, "state_dir": str(state_dir),
         })
         execution_cwd = Path(source_snapshot["working_directory"])
+        managed_source_snapshot = True
     else:
         state_dir.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -718,7 +746,9 @@ write_state({"job_id":p["job_id"],"status":final_status,"host":os.uname().nodena
         "job_id": job_id, "status": "starting", "worker_pid": worker.pid,
         "state_path": str(state_path), "log_path": str(log_path),
         "execution_working_directory": str(execution_cwd),
-        "source_snapshot_path": source_snapshot["snapshot_root"] if source_snapshot else None,
+        "source_snapshot_path": (
+            source_snapshot["snapshot_root"] if source_snapshot and managed_source_snapshot else None
+        ),
     }
 
 
@@ -1000,6 +1030,48 @@ def preview_archive_staging(data):
     return {"status": "scanned", "entries": entries, "skipped": skipped}
 
 
+def inspect_index_paths(data):
+    """Read filesystem metadata for exact in-root paths without hashing contents."""
+    root = Path(data["root"]).expanduser()
+    if not root.is_absolute() or ".." in root.parts or root.resolve(strict=True) != root:
+        raise ValueError("File index root must be an absolute non-symlink path")
+    paths = data.get("relative_paths")
+    if not isinstance(paths, list) or any(not isinstance(item, str) for item in paths):
+        raise ValueError("relative_paths must be a list of paths")
+    entries = []
+    for relative in sorted(set(paths)):
+        path = resolve_file_index_path(root, relative)
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode):
+            kind, size = "file", info.st_size
+        elif stat.S_ISDIR(info.st_mode):
+            kind, size = "directory", None
+        else:
+            raise ValueError("Indexed archive path is not a regular file or directory: " + str(path))
+        entries.append({
+            "path": str(path), "kind": kind, "size_bytes": size,
+            "mtime_ns": info.st_mtime_ns, "mode": info.st_mode,
+        })
+    return entries
+
+
+def resolve_file_index_path(root, relative):
+    path = Path(relative)
+    if path.is_absolute() or not path.parts or path.as_posix() != relative:
+        raise ValueError("File index update path must be a normalized relative path")
+    current = root
+    for part in path.parts:
+        if part in (".", ".."):
+            raise ValueError("File index update path leaves its root")
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("File index update refuses symbolic links: " + str(current))
+    resolved = current.resolve(strict=True)
+    if resolved != root and root not in resolved.parents:
+        raise ValueError("File index update path leaves its root")
+    return resolved
+
+
 def inspect_job_output(data):
     root = Path(data["working_directory"]).expanduser().resolve(strict=True)
     relative = data["relative_path"]
@@ -1091,11 +1163,86 @@ def resolve_source_path(data):
     info = resolved.lstat()
     if stat.S_ISREG(info.st_mode):
         kind = "file"
+        size = info.st_size
     elif stat.S_ISDIR(info.st_mode):
         kind = "directory"
+        size = None
     else:
         raise ValueError("Input source must be a regular file or directory")
-    return {"kind": kind, "path": str(resolved)}
+    return {
+        "kind": kind, "path": str(resolved), "size_bytes": size,
+        "mtime_ns": info.st_mtime_ns,
+    }
+
+
+
+def walk_tree_batches(data):
+    """Stream a metadata-only tree snapshot without following symbolic links."""
+    root_text = data["root"]
+    root = Path(root_text)
+    if not root.is_absolute() or ".." in root.parts or str(root) != root_text:
+        raise ValueError("File index root must be an absolute normalized path")
+    if root.is_symlink() or not root.is_dir() or root.resolve(strict=True) != root:
+        raise ValueError("File index root must be an accessible non-symlink directory")
+    root_info = root.lstat()
+    batch = [{
+        "path": str(root), "kind": "directory", "size_bytes": None,
+        "mtime_ns": root_info.st_mtime_ns, "mode": root_info.st_mode,
+    }]
+    errors = []
+    omitted_errors = 0
+    count = 1
+    pending = [root]
+
+    def record_error(path, error):
+        nonlocal omitted_errors
+        if len(errors) < 1000:
+            errors.append({"path": str(path), "error": str(error)})
+        else:
+            omitted_errors += 1
+
+    while pending:
+        directory = pending.pop()
+        try:
+            with os.scandir(str(directory)) as entries:
+                for entry in entries:
+                    path = Path(entry.path)
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if stat.S_ISDIR(info.st_mode):
+                            kind = "directory"
+                            size = None
+                            pending.append(path)
+                        elif stat.S_ISREG(info.st_mode):
+                            kind = "file"
+                            size = info.st_size
+                        elif stat.S_ISLNK(info.st_mode):
+                            kind = "symlink"
+                            size = info.st_size
+                        else:
+                            kind = "other"
+                            size = info.st_size
+                        batch.append({
+                            "path": str(path), "kind": kind, "size_bytes": size,
+                            "mtime_ns": info.st_mtime_ns, "mode": info.st_mode,
+                        })
+                        count += 1
+                        if len(batch) >= 500:
+                            yield {"type": "batch", "entries": batch}
+                            batch = []
+                    except OSError as exc:
+                        record_error(path, exc)
+        except OSError as exc:
+            record_error(directory, exc)
+        if len(batch) >= 500:
+            yield {"type": "batch", "entries": batch}
+            batch = []
+    if batch:
+        yield {"type": "batch", "entries": batch}
+    yield {
+        "type": "complete", "complete": not errors and omitted_errors == 0,
+        "entry_count": count, "errors": errors, "omitted_errors": omitted_errors,
+    }
 
 
 def inspect_source_input(data):
@@ -1145,6 +1292,146 @@ def inspect_source_input(data):
     return {"kind": "directory", "path": str(resolved), "files": sorted(files, key=lambda item: item["relative_path"])}
 
 
+def prepare_workspace_export(data):
+    job_id = data["job_id"]
+    if not re.fullmatch(r"[0-9a-f-]{36}", job_id):
+        raise ValueError("Invalid job ID")
+    root = Path(data["root"]).expanduser()
+    if not root.is_absolute() or root.resolve(strict=False) != root:
+        raise ValueError("Workspace export root must be an absolute non-symlink path")
+    allowed_roots = [Path(item).expanduser().resolve(strict=True) for item in data.get("allowed_roots", [])]
+    working_directory = Path(data["working_directory"]).expanduser().resolve(strict=True)
+    if not allowed_roots or not any(working_directory == allowed or allowed in working_directory.parents for allowed in allowed_roots):
+        raise ValueError("Source workspace is outside configured asset_source_roots")
+    root.mkdir(parents=True, exist_ok=True)
+    if root.is_symlink() or root.resolve(strict=True) != root:
+        raise ValueError("Workspace export root is unsafe")
+    exports = root / "workspace-exports"
+    export = exports / job_id
+    if exports.is_symlink() or export.is_symlink():
+        raise ValueError("Workspace export path contains a symlink")
+    exports.mkdir(exist_ok=True)
+    export.mkdir(exist_ok=True)
+    state_dir = export / "state"
+    try:
+        snapshot = create_git_snapshot({
+            "job_id": job_id, "working_directory": str(working_directory),
+            "git_revision": data["git_revision"], "state_dir": str(state_dir),
+        })
+    except Exception:
+        if export.exists():
+            shutil.rmtree(export)
+        raise
+    return snapshot
+
+
+def cleanup_workspace_export(data):
+    job_id = data["job_id"]
+    if not re.fullmatch(r"[0-9a-f-]{36}", job_id):
+        raise ValueError("Invalid job ID")
+    root = Path(data["root"]).expanduser()
+    if not root.is_absolute() or root.is_symlink() or root.resolve(strict=False) != root:
+        raise ValueError("Workspace export root is unsafe")
+    exports = root / "workspace-exports"
+    export = exports / job_id
+    if not exports.exists() or not export.exists():
+        return {"cleaned": True, "already_removed": True}
+    if exports.is_symlink() or export.is_symlink() or not export.is_dir():
+        raise ValueError("Workspace export path is unsafe")
+    snapshot = export / "state" / "snapshots" / job_id
+    marker = snapshot / ".multiserver-source.json"
+    if snapshot.is_symlink() or marker.is_symlink() or not marker.is_file():
+        raise ValueError("Workspace export snapshot metadata is missing or unsafe")
+    metadata = json.loads(marker.read_text())
+    expected_revision = data.get("git_revision")
+    if metadata.get("revision", "").lower() != str(expected_revision).lower():
+        raise ValueError("Workspace export revision changed before cleanup")
+    shutil.rmtree(export)
+    return {"cleaned": True, "already_removed": False}
+
+
+def inspect_workspace_snapshot(data):
+    root = Path(data["root"]).expanduser()
+    if not root.is_absolute() or root.is_symlink() or root.resolve(strict=True) != root:
+        raise ValueError("Workspace cache root is unsafe")
+    job_id = data["job_id"]
+    if not re.fullmatch(r"[0-9a-f-]{36}", job_id):
+        raise ValueError("Invalid job ID")
+    role = data["role"]
+    if role == "export":
+        expected = root / "workspace-exports" / job_id / "state" / "snapshots" / job_id
+    elif role == "staged":
+        expected = root / "source-inputs" / job_id / "workspace" / job_id
+    else:
+        raise ValueError("Invalid workspace snapshot role")
+    snapshot = Path(data["path"]).expanduser()
+    if snapshot != expected or snapshot.is_symlink() or not snapshot.is_dir():
+        raise ValueError("Workspace snapshot path is missing or outside its job cache")
+    marker = snapshot / ".multiserver-source.json"
+    if marker.is_symlink() or not marker.is_file():
+        raise ValueError("Workspace snapshot metadata is missing or unsafe")
+    metadata = json.loads(marker.read_text())
+    if metadata.get("revision", "").lower() != str(data["git_revision"]).lower():
+        raise ValueError("Workspace snapshot has a different Git revision")
+    working_directory = Path(metadata.get("working_directory", "."))
+    if working_directory.is_absolute() or ".." in working_directory.parts:
+        raise ValueError("Workspace working directory escapes its snapshot")
+    resolved_working_directory = (snapshot / working_directory).resolve(strict=True)
+    try:
+        resolved_working_directory.relative_to(snapshot.resolve(strict=True))
+    except ValueError as exc:
+        raise ValueError("Workspace working directory escapes its snapshot") from exc
+    if not resolved_working_directory.is_dir():
+        raise ValueError("Workspace working directory is missing from its snapshot")
+
+    files = []
+    for current, directories, filenames in os.walk(snapshot, topdown=True, followlinks=False):
+        current_path = Path(current)
+        for name in list(directories):
+            child = current_path / name
+            info = child.lstat()
+            relative = child.relative_to(snapshot).as_posix()
+            if stat.S_ISLNK(info.st_mode):
+                link_target = os.readlink(child)
+                resolved_link = (child.parent / link_target).resolve(strict=False)
+                try:
+                    resolved_link.relative_to(snapshot.resolve(strict=True))
+                except ValueError as exc:
+                    raise ValueError("Workspace snapshot symlink leaves its root") from exc
+                files.append({"relative_path": relative, "kind": "symlink", "link_target": link_target})
+                directories.remove(name)
+            elif not stat.S_ISDIR(info.st_mode):
+                raise ValueError("Workspace snapshot contains a special directory entry")
+        for name in filenames:
+            child = current_path / name
+            info = child.lstat()
+            relative = child.relative_to(snapshot).as_posix()
+            if stat.S_ISLNK(info.st_mode):
+                link_target = os.readlink(child)
+                resolved_link = (child.parent / link_target).resolve(strict=False)
+                try:
+                    resolved_link.relative_to(snapshot.resolve(strict=True))
+                except ValueError as exc:
+                    raise ValueError("Workspace snapshot symlink leaves its root") from exc
+                files.append({"relative_path": relative, "kind": "symlink", "link_target": link_target})
+            elif stat.S_ISREG(info.st_mode):
+                files.append({
+                    "relative_path": relative, "kind": "file", "size_bytes": info.st_size,
+                    "mtime_seconds": int(info.st_mtime),
+                    "executable": bool(info.st_mode & stat.S_IXUSR),
+                })
+            else:
+                raise ValueError("Workspace snapshot contains a special file")
+    files.sort(key=lambda item: item["relative_path"])
+    return {
+        "snapshot_root": str(snapshot), "revision": metadata["revision"],
+        "working_directory": working_directory.as_posix(),
+        "file_count": len(files),
+        "size_bytes": sum(item.get("size_bytes", 0) for item in files),
+        "files": files,
+    }
+
+
 def prepare_source_cache(data):
     root = Path(data["root"]).expanduser()
     if not root.is_absolute() or root.resolve(strict=False) != root:
@@ -1189,13 +1476,30 @@ def cleanup_source_cache(data):
         raise ValueError("Job input cache target is unsafe")
     if target.resolve() != target or target.parent.resolve() != parent:
         raise ValueError("Job input cache target escaped its configured root")
+    workspace_root = target / "workspace" / job_id
+    workspace_marker = workspace_root / ".multiserver-source.json"
+    allow_workspace_links = workspace_marker.is_file() and not workspace_marker.is_symlink()
+    if allow_workspace_links:
+        metadata = json.loads(workspace_marker.read_text())
+        allow_workspace_links = bool(re.fullmatch(
+            r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", str(metadata.get("revision", "")),
+        ))
     for current, directories, filenames in os.walk(target, followlinks=False):
         current_path = Path(current)
         for name in directories + filenames:
             child = current_path / name
             info = child.lstat()
-            if stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid():
-                raise ValueError("Job input cache contains a symlink or foreign-owned path")
+            if info.st_uid != os.getuid():
+                raise ValueError("Job input cache contains a foreign-owned path")
+            if stat.S_ISLNK(info.st_mode):
+                if not allow_workspace_links:
+                    raise ValueError("Job input cache contains an unexpected symlink")
+                try:
+                    child.relative_to(workspace_root)
+                    child.resolve(strict=False).relative_to(workspace_root.resolve(strict=True))
+                except (ValueError, OSError) as exc:
+                    raise ValueError("Workspace symlink leaves its job snapshot") from exc
+                continue
             if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
                 raise ValueError("Job input cache contains a special file")
             if stat.S_ISREG(info.st_mode):
@@ -1483,12 +1787,20 @@ def dispatch(operation, data):
         return cleanup_job_files(data)
     if operation == "inspect_job_output":
         return inspect_job_output(data)
+    if operation == "inspect_index_paths":
+        return inspect_index_paths(data)
     if operation == "inspect_source_input":
         return inspect_source_input(data)
     if operation == "resolve_source_path":
         return resolve_source_path(data)
     if operation == "prepare_source_cache":
         return prepare_source_cache(data)
+    if operation == "prepare_workspace_export":
+        return prepare_workspace_export(data)
+    if operation == "cleanup_workspace_export":
+        return cleanup_workspace_export(data)
+    if operation == "inspect_workspace_snapshot":
+        return inspect_workspace_snapshot(data)
     if operation == "cleanup_source_cache":
         return cleanup_source_cache(data)
     if operation == "preview_archive_staging":
@@ -1575,4 +1887,10 @@ def dispatch(operation, data):
 
 
 if __name__ == "__main__":
-    print(json.dumps(dispatch(sys.argv[1], json.load(sys.stdin)), ensure_ascii=False))
+    operation = sys.argv[1]
+    request = json.load(sys.stdin)
+    if operation == "stream_tree":
+        for event in walk_tree_batches(request):
+            print(json.dumps(event, ensure_ascii=False), flush=True)
+    else:
+        print(json.dumps(dispatch(operation, request), ensure_ascii=False))

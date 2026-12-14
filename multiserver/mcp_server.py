@@ -19,21 +19,28 @@ from .sweeps import expand_parameter_sweep, sweep_status
 from .node_registry import NodeRegistry
 from .source_inputs import resolve_source_inputs
 from .placement import live_placement_report
+from .source_workspace import resolve_source_workspace
+from .file_index import FileIndex, configured_index_roots, scan_configured_roots
+from .file_requirements import resolve_file_requirements
+import threading
 
 
 TOOLS = [
     {"name":"get_cluster_status","description":"Read live CPU, memory, GPU, disk and process status for registered nodes.","inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"list_cluster_nodes","description":"List enabled and disabled cluster nodes without credentials.","inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
-    {"name":"add_cluster_node","description":"Register a new worker node using its SSH alias, absolute managed paths and optional environment command prefixes.","inputSchema":{"type":"object","properties":{"node_id":{"type":"string"},"ssh_host":{"type":"string"},"audit_paths":{"type":"array","items":{"type":"string"},"minItems":1},"usage_paths":{"type":"array","items":{"type":"string"}},"worker_state_dir":{"type":"string"},"worker_asset_cache":{"type":"string"},"worker_fetch_launcher":{"type":"string"},"weft_host":{"type":"string"},"managed_temporary_roots":{"type":"array","items":{"type":"string"}},"asset_source_roots":{"type":"array","items":{"type":"string"}},"environments":{"type":"object","additionalProperties":{"type":"array","minItems":1,"items":{"type":"string"}}}},"required":["node_id","ssh_host","audit_paths"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
+    {"name":"add_cluster_node","description":"Register a new worker node using its SSH alias, absolute managed paths and optional environment command prefixes.","inputSchema":{"type":"object","properties":{"node_id":{"type":"string"},"ssh_host":{"type":"string"},"audit_paths":{"type":"array","items":{"type":"string"},"minItems":1},"usage_paths":{"type":"array","items":{"type":"string"}},"worker_state_dir":{"type":"string"},"worker_asset_cache":{"type":"string"},"worker_fetch_launcher":{"type":"string"},"weft_host":{"type":"string"},"managed_temporary_roots":{"type":"array","items":{"type":"string"}},"asset_source_roots":{"type":"array","items":{"type":"string"}},"file_index_roots":{"type":"array","items":{"type":"string"}},"environments":{"type":"object","additionalProperties":{"type":"array","minItems":1,"items":{"type":"string"}}}},"required":["node_id","ssh_host","audit_paths"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
     {"name":"remove_cluster_node","description":"Deactivate a node after its queued and running tasks finish. Historical node details remain available.","inputSchema":{"type":"object","properties":{"node_id":{"type":"string"}},"required":["node_id"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
     {"name":"enable_cluster_node","description":"Reactivate a previously configured cluster node.","inputSchema":{"type":"object","properties":{"node_id":{"type":"string"}},"required":["node_id"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
     {"name":"search_assets","description":"Search registered datasets, checkpoints and experiment artifacts.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"asset_type":{"type":"string"},"project_id":{"type":"string"},"pinned":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":1000}},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
+    {"name":"search_files","description":"Search the metadata-only index of configured server and archive roots. Results show each indexed location and the freshness of its root scan.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"filename":{"type":"string"},"path":{"type":"string"},"node_id":{"type":"string"},"kind":{"type":"string","enum":["file","directory","symlink","other"]},"min_size":{"type":"integer","minimum":0},"max_size":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":1000},"offset":{"type":"integer","minimum":0}},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
+    {"name":"list_file_index_roots","description":"Show configured roots and their file-index scan status.","inputSchema":{"type":"object","properties":{"node_id":{"type":"string"}},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
+    {"name":"refresh_file_index","description":"Start a metadata-only refresh for configured roots. This updates the central index without reading file contents or computing hashes.","inputSchema":{"type":"object","properties":{"node_id":{"type":"string"},"root_path":{"type":"string"}},"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False}},
     {"name":"get_asset_dependency_graph","description":"Read the dependency lineage of a registered asset, including unresolved dependency IDs.","inputSchema":{"type":"object","properties":{"asset_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":5000}},"required":["asset_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"list_projects","description":"List project IDs represented in experiment and asset records.","inputSchema":{"type":"object","properties":{},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"search_experiments","description":"Search persisted experiment records by name or ID, project, state, dataset version, Git revision, seed or assigned node. This reads the queue without polling Workers.","inputSchema":{"type":"object","properties":{"query":{"type":"string","maxLength":256},"project_id":{"type":"string"},"state":{"type":"string","enum":["queued","running","succeeded","failed","cancelled"]},"dataset_version":{"type":"string"},"git_revision":{"type":"string"},"seed":{"type":"integer"},"node_id":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":1000}},"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"get_sweep_status","description":"Read a parameter sweep group, count member states and compare archived metrics for successful members.","inputSchema":{"type":"object","properties":{"sweep_id":{"type":"string"}},"required":["sweep_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True}},
-    {"name":"submit_experiment","description":"Submit an experiment specification to the persistent queue. Set required_environment to use the matching registered command prefix. Declare extra disposable relative paths in cleanup_paths. List important result files in outputs. After a successful task, MultiServer archives and registers declared outputs, then removes their Worker copies from that task's working directory after checking the archived hash, file identity, ownership, links, open handles and active source_inputs. Files not declared in outputs or cleanup_paths, and outputs from failed or cancelled tasks, are retained.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"array","items":{"type":"string"}},"working_directory":{"type":"string"},"priority":{"type":"integer","minimum":-1000,"maximum":1000},"env":{"type":"object","additionalProperties":{"type":"string"}},"resources":{"type":"object"},"project":{"type":"string"},"git_revision":{"type":"string"},"required_environment":{"type":"string"},"seed":{"type":"integer"},"inputs":{"type":"array","items":{"type":"string"}},"source_inputs":{"type":"array","items":{"oneOf":[{"type":"string","description":"Absolute server path. MultiServer finds the configured node that contains it."},{"type":"object","properties":{"name":{"type":"string"},"node_id":{"type":"string","description":"Optional when the path resolves to exactly one node."},"path":{"type":"string"}},"required":["path"],"additionalProperties":False}]}},"outputs":{"type":"array","items":{"type":"string"}},"cleanup_paths":{"type":"array","items":{"type":"string"}},"depends_on":{"type":"array","items":{"type":"string"}}},"required":["name","command","working_directory"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False}},
-    {"name":"submit_parameter_sweep","description":"Expand a bounded Cartesian parameter grid and atomically submit every experiment job. Set required_environment to use the matching registered command prefix. Declare extra disposable relative paths in cleanup_paths. List important result files in outputs. After a successful task, MultiServer archives and registers declared outputs, then removes their Worker copies from that task's working directory after checking the archived hash, file identity, ownership, links, open handles and active source_inputs. Files not declared in outputs or cleanup_paths, and outputs from failed or cancelled tasks, are retained.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"array","items":{"type":"string"}},"working_directory":{"type":"string"},"priority":{"type":"integer","minimum":-1000,"maximum":1000},"env":{"type":"object","additionalProperties":{"type":"string"}},"resources":{"type":"object"},"project":{"type":"string"},"git_revision":{"type":"string"},"required_environment":{"type":"string"},"seed":{"type":"integer"},"inputs":{"type":"array","items":{"type":"string"}},"source_inputs":{"type":"array","items":{"oneOf":[{"type":"string","description":"Absolute server path. MultiServer finds the configured node that contains it."},{"type":"object","properties":{"name":{"type":"string"},"node_id":{"type":"string","description":"Optional when the path resolves to exactly one node."},"path":{"type":"string"}},"required":["path"],"additionalProperties":False}]}},"outputs":{"type":"array","items":{"type":"string"}},"cleanup_paths":{"type":"array","items":{"type":"string"}},"depends_on":{"type":"array","items":{"type":"string"}},"parameters":{"type":"object","additionalProperties":{"type":"array"}}},"required":["name","command","working_directory","parameters"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False}},
+    {"name":"submit_experiment","description":"Submit an experiment specification to the persistent queue. Set required_environment to use the matching registered command prefix. Declare extra disposable relative paths in cleanup_paths. List important result files in outputs. After a successful task, MultiServer archives and registers declared outputs, then removes their Worker copies from that task's working directory after checking the archived hash, file identity, ownership, links, open handles and active source_inputs. Files not declared in outputs or cleanup_paths, and outputs from failed or cancelled tasks, are retained.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"array","items":{"type":"string"}},"working_directory":{"type":"string"},"source_workspace":{"oneOf":[{"type":"string","description":"Absolute Git workspace path. MultiServer locates and stages its pinned commit."},{"type":"object","properties":{"path":{"type":"string"},"node_id":{"type":"string"}},"required":["path"],"additionalProperties":False}]},"priority":{"type":"integer","minimum":-1000,"maximum":1000},"env":{"type":"object","additionalProperties":{"type":"string"}},"resources":{"type":"object"},"project":{"type":"string"},"git_revision":{"type":"string"},"required_environment":{"type":"string"},"seed":{"type":"integer"},"inputs":{"type":"array","items":{"type":"string"}},"source_inputs":{"type":"array","items":{"oneOf":[{"type":"string","description":"Absolute server path. MultiServer finds the configured node that contains it."},{"type":"object","properties":{"name":{"type":"string"},"node_id":{"type":"string","description":"Optional when the path resolves to exactly one node."},"path":{"type":"string"}},"required":["path"],"additionalProperties":False}]}},"outputs":{"type":"array","items":{"type":"string"}},"cleanup_paths":{"type":"array","items":{"type":"string"}},"depends_on":{"type":"array","items":{"type":"string"}}},"required":["name","command"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False}},
+    {"name":"submit_parameter_sweep","description":"Expand a bounded Cartesian parameter grid and atomically submit every experiment job. Set required_environment to use the matching registered command prefix. Declare extra disposable relative paths in cleanup_paths. List important result files in outputs. After a successful task, MultiServer archives and registers declared outputs, then removes their Worker copies from that task's working directory after checking the archived hash, file identity, ownership, links, open handles and active source_inputs. Files not declared in outputs or cleanup_paths, and outputs from failed or cancelled tasks, are retained.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"command":{"type":"array","items":{"type":"string"}},"working_directory":{"type":"string"},"source_workspace":{"oneOf":[{"type":"string","description":"Absolute Git workspace path. MultiServer locates and stages its pinned commit."},{"type":"object","properties":{"path":{"type":"string"},"node_id":{"type":"string"}},"required":["path"],"additionalProperties":False}]},"priority":{"type":"integer","minimum":-1000,"maximum":1000},"env":{"type":"object","additionalProperties":{"type":"string"}},"resources":{"type":"object"},"project":{"type":"string"},"git_revision":{"type":"string"},"required_environment":{"type":"string"},"seed":{"type":"integer"},"inputs":{"type":"array","items":{"type":"string"}},"source_inputs":{"type":"array","items":{"oneOf":[{"type":"string","description":"Absolute server path. MultiServer finds the configured node that contains it."},{"type":"object","properties":{"name":{"type":"string"},"node_id":{"type":"string","description":"Optional when the path resolves to exactly one node."},"path":{"type":"string"}},"required":["path"],"additionalProperties":False}]}},"outputs":{"type":"array","items":{"type":"string"}},"cleanup_paths":{"type":"array","items":{"type":"string"}},"depends_on":{"type":"array","items":{"type":"string"}},"parameters":{"type":"object","additionalProperties":{"type":"array"}}},"required":["name","command","parameters"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False}},
     {"name":"get_experiment_status","description":"Read one experiment status and reconcile it with the worker process.","inputSchema":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"get_experiment_logs","description":"Read the most recent output from a remote experiment log.","inputSchema":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True}},
     {"name":"diagnose_gpu_oom","description":"Analyze a failed GPU job log and list larger-VRAM node candidates. This does not retry or change the job.","inputSchema":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":False},"annotations":{"readOnlyHint":True}},
@@ -45,6 +52,25 @@ TOOLS = [
     {"name":"retry_experiment","description":"Create a linked retry attempt for a failed or cancelled job, optionally overriding GPU type, count or node restrictions after an OOM diagnosis.","inputSchema":{"type":"object","properties":{"job_id":{"type":"string"},"resources":{"type":"object"}},"required":["job_id"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":False,"idempotentHint":False}},
     {"name":"cancel_experiment","description":"Explicitly cancel a queued or running experiment.","inputSchema":{"type":"object","properties":{"job_id":{"type":"string"}},"required":["job_id"],"additionalProperties":False},"annotations":{"readOnlyHint":False,"destructiveHint":True}},
 ]
+
+_FILE_REQUIREMENT_SCHEMA = {
+    "type": "array",
+    "description": "Find an input in the configured per-server file index by exact filename or absolute path, optionally constrained by node, size and modification time.",
+    "items": {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "filename": {"type": "string"},
+            "path": {"type": "string"},
+            "node_id": {"type": "string"},
+            "kind": {"type": "string", "enum": ["file", "directory"]},
+            "size_bytes": {"type": "integer", "minimum": 0},
+            "mtime_ns": {"type": "integer", "minimum": 0},
+        },
+        "anyOf": [{"required": ["filename"]}, {"required": ["path"]}],
+        "additionalProperties": False,
+    },
+}
 
 _INPUT_REQUIREMENT_SCHEMA = {
     "type": "array",
@@ -68,7 +94,8 @@ _INPUT_REQUIREMENT_SCHEMA = {
 for _tool in TOOLS:
     if _tool["name"] in {"submit_experiment", "submit_parameter_sweep"}:
         _tool["inputSchema"]["properties"]["input_requirements"] = _INPUT_REQUIREMENT_SCHEMA
-        _tool["description"] += " Declare registered inputs with input_requirements or give source_inputs an absolute server path. MultiServer probes that exact path under configured asset_source_roots, identifies its source node, stages a job-specific copy on the selected worker, exposes the name-to-path map in MULTISERVER_INPUTS_JSON, preserves the original and removes the staged copy after a terminal state. Add node_id only when the same path exists on multiple nodes."
+        _tool["inputSchema"]["properties"]["file_requirements"] = _FILE_REQUIREMENT_SCHEMA
+        _tool["description"] += " Use file_requirements to locate an input by name or path from the central per-server file index. Provide source_workspace as an absolute Git repository path and git_revision to let MultiServer verify the clean commit, create a tracked-file snapshot, and stage it to the selected Worker. The source workspace itself must be under a configured asset_source_roots path. Existing worker-local working_directory jobs remain supported. Declare registered inputs with input_requirements or give source_inputs an absolute server path. MultiServer probes that exact path under configured asset_source_roots, identifies its source node, stages a job-specific copy on the selected worker, exposes the name-to-path map in MULTISERVER_INPUTS_JSON, preserves the original and removes the staged copy after a terminal state. Add node_id only when the same path exists on multiple nodes."
 
 
 class RestGateway:
@@ -117,6 +144,15 @@ class RestGateway:
             return self.request("DELETE", "/api/cluster/nodes/" + arguments["node_id"])
         if name == "enable_cluster_node":
             return self.request("POST", "/api/cluster/nodes/" + arguments["node_id"] + "/enable")
+        if name == "search_files":
+            query = {key: value for key, value in arguments.items() if value is not None}
+            return self.request("GET", "/api/storage/index/search", query=query)
+        if name == "list_file_index_roots":
+            query = {key: value for key, value in arguments.items() if value is not None}
+            return self.request("GET", "/api/storage/index/roots", query=query)
+        if name == "refresh_file_index":
+            query = {key: value for key, value in arguments.items() if value is not None}
+            return self.request("POST", "/api/storage/index/scan", query=query)
         if name == "search_assets":
             query = {key: value for key, value in arguments.items() if value is not None}
             return self.request("GET", "/api/assets", query=query)
@@ -191,6 +227,9 @@ class Gateway:
         database = self.config.get("task_database", str(Path.home() / ".local/share/multiserver/jobs.sqlite3"))
         self.jobs = JobQueue(database)
         self.assets = AssetRegistry(database)
+        self.file_index = FileIndex(database)
+        for root in configured_index_roots(self.config):
+            self.file_index.register_root(root["node_id"], root["root_path"])
         self.projects = ProjectRegistry(database)
         self.node_registry = NodeRegistry(self.config_path, database)
         roots = self.config.get("managed_cache_roots", [])
@@ -222,6 +261,44 @@ class Gateway:
             self.config.clear()
             self.config.update(json.loads(self.config_path.read_text()))
             return result
+        if name == "search_files":
+            return self.file_index.search(
+                query=arguments.get("query"), filename=arguments.get("filename"),
+                path=arguments.get("path"), node_id=arguments.get("node_id"),
+                kind=arguments.get("kind"), min_size=arguments.get("min_size"),
+                max_size=arguments.get("max_size"), limit=arguments.get("limit", 100),
+                offset=arguments.get("offset", 0),
+            )
+        if name == "list_file_index_roots":
+            configured = configured_index_roots(self.config)
+            node_id = arguments.get("node_id")
+            if node_id is not None:
+                configured = [root for root in configured if root["node_id"] == node_id]
+            statuses = {
+                (item["node_id"], item["root_path"]): item
+                for item in self.file_index.roots(node_id=node_id)
+            }
+            return [{
+                "node_id": root["node_id"], "root_path": root["root_path"],
+                "source": root["source"],
+                **{
+                    key: statuses.get((root["node_id"], root["root_path"]), {}).get(key)
+                    for key in (
+                        "scan_status", "scan_started_at", "scan_completed_at",
+                        "last_updated_at", "indexed_entries", "scan_error",
+                    )
+                },
+            } for root in configured]
+        if name == "refresh_file_index":
+            node_id = arguments.get("node_id")
+            root_path = arguments.get("root_path")
+            worker = threading.Thread(
+                target=scan_configured_roots,
+                args=(self.file_index, self.config, node_id, root_path, self.password),
+                daemon=True,
+            )
+            worker.start()
+            return {"status": "started", "node_id": node_id, "root_path": root_path}
         if name == "search_assets":
             return self.assets.search(
                 query=arguments.get("query"), asset_type=arguments.get("asset_type"),
@@ -248,9 +325,11 @@ class Gateway:
                 password=self.password,
             )
         if name == "submit_experiment":
+            indexed = resolve_file_requirements(arguments, self.file_index, self.config)
             resolved = resolve_source_inputs(
-                resolve_job_inputs(arguments, self.assets), self.config, password=self.password,
+                resolve_job_inputs(indexed, self.assets), self.config, password=self.password,
             )
+            resolved = resolve_source_workspace(resolved, self.config, password=self.password)
             placement = live_placement_report(
                 resolved, self.config, self.jobs, password=self.password,
             )
@@ -258,9 +337,11 @@ class Gateway:
             job["placement"] = placement
             return job
         if name == "submit_parameter_sweep":
+            indexed = resolve_file_requirements(arguments, self.file_index, self.config)
             resolved = resolve_source_inputs(
-                resolve_job_inputs(arguments, self.assets), self.config, password=self.password,
+                resolve_job_inputs(indexed, self.assets), self.config, password=self.password,
             )
+            resolved = resolve_source_workspace(resolved, self.config, password=self.password)
             placement = live_placement_report(
                 resolved, self.config, self.jobs, password=self.password,
             )

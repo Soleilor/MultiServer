@@ -8,7 +8,7 @@ PES 已于 2026-12-13 退役。所有新实验统一通过 MultiServer 的 Codex
 
 ## 项目文档归档
 
-项目文档以 Git 仓库为编辑源。每次新增或修改文档后，将 README、AGENTS.md、docs、skills 及仓库内其他 Markdown、RST、AsciiDoc、TXT 文档归档到 37 服务器。归档保留仓库相对路径，每次运行创建独立时间快照，并在 37 上校验 SHA-256。归档位于 `/home/Liq/Code/ResearchHub-archive/MultiServer/docs/`，与 FRB 实验数据分开。
+项目文档以 Git 仓库为编辑源。每天集中将当天新增或修改的 README、AGENTS.md、docs、skills 及仓库内其他 Markdown、RST、AsciiDoc、TXT 文档归档到 37 服务器一次，减少频繁传输。归档保留仓库相对路径，每次运行创建独立时间快照，并在 37 上校验 SHA-256。归档位于 `/home/Liq/Code/ResearchHub-archive/MultiServer/docs/`，与 FRB 实验数据分开。
 
 在已配置到 37 的 SSH 客户端上，从仓库根目录运行：
 
@@ -153,7 +153,7 @@ outputs: [metrics.json, checkpoint.pt]
 
 `input_requirements` lets the submitter name registered files without first searching the asset catalog. At submission, MultiServer matches each selector against registered asset metadata and resolves it to an asset ID. A selector must identify exactly one asset marked `verified`; a missing, unverified or ambiguous match rejects the whole submission before any job is queued and returns candidate records where available. Selectors support `filename`, `sha256`, `asset_type`, `project_id`, `experiment_id`, `dataset_version` and `git_revision`; include enough fields to identify the intended version. This reads the catalog and does not crawl server filesystems. Existing explicit `inputs` asset IDs remain supported. The resolved asset IDs and provenance are stored with the job, then the scheduler uses the registered locations and worker cache to fetch the files.
 
-For an unregistered file or directory, give Codex its absolute server path in `source_inputs`. MultiServer checks only that exact path against configured source roots on eligible nodes, in parallel. It does not recursively search server directories to locate it. When exactly one server contains the path, MultiServer records the source node automatically:
+For an unregistered file or directory, Codex can give its absolute server path in `source_inputs`, or describe it with `file_requirements` to look it up in the central directory index. Exact `source_inputs` paths keep their existing behavior. Index-based selectors can locate files without Codex searching server directories:
 
 ```yaml
 name: frb-evaluation
@@ -169,13 +169,53 @@ resources:
   cpu_count: 4
 ```
 
-The command should normally load `MULTISERVER_INPUTS_JSON` in its code and read the path mapped by the input name. A path-only entry gets a default name from its basename, so the example input can be read as `json.loads(os.environ["MULTISERVER_INPUTS_JSON"])["events-v4.h5"]`. Add an optional `name` only when the program expects a different key. The matching node must list the path under `asset_source_roots`. If more than one node contains the same exact path, submission returns the matching node IDs so the intended copy can be selected with an optional `node_id`. Missing paths and inaccessible candidates are reported before a job is queued. MultiServer validates the declared path, then stages it directly from the source server to the selected worker over SSH, without storing the input payload on the Codex workstation or controller disk. If the selected worker already hosts the input, the scheduler passes its original path in place. Otherwise, it creates a job-specific cache copy, records a cleanup receipt, and removes that copy after the job reaches a terminal state. Failed cleanup is retried by scheduler reconciliation. Source files remain intact. Source-cache cleanup uses `source_input_cleanup_timeout_seconds` from the private cluster configuration, defaulting to 15 seconds and accepting 1–3600. Failed cleanup retries back off for five minutes by default. The scheduler checks all running jobs and handles at most one terminal cleanup or archive follow-up per cycle so unreachable Workers cannot delay fresh queue dispatch. The scheduler launches currently feasible queued work before reconciling terminal follow-ups, so a slow cleanup does not prevent a ready task from starting. After successful execution, declared `outputs` are transferred to the central archive and registered. Worker output cleanup follows the existing archive-before-delete rules. The selected worker must expose an SSH host for staging, and its Weft execution must use the same worker filesystem.
+提交中也可以用索引查找尚未登记为资产的文件：
 
-When the source is already registered, prefer `input_requirements` with enough metadata to identify one verified asset. Use `source_inputs` when Codex knows the exact server and path or the file has not yet been registered. The standard Codex request contains the task command, resource needs, each input as an absolute server path, and important relative output paths. An optional input name can be supplied when the program expects a specific `MULTISERVER_INPUTS_JSON` key. Submit that declaration through `submit_experiment` (MCP) or `POST /api/jobs`; MultiServer handles worker placement, temporary input copies, result archival and eligible cleanup. Codex should not manually move datasets or intermediate files between servers. The Dashboard submission form accepts the same `source_inputs` JSON array.
+```yaml
+file_requirements:
+  - filename: events-v4.h5
+    name: events
+    kind: file
+    node_id: "37" # 可选，用于限定服务器
+```
+
+MultiServer 在控制端 SQLite 中保存各服务器配置根目录的路径、类型、大小、修改时间和权限元数据，不复制文件内容，也不计算内容哈希。先通过 `file_index_roots` 配置需要纳入索引的绝对目录，归档根目录会自动纳入。索引扫描使用深度优先方式读取目录项，并行扫描多个根目录。完整扫描才会把未出现的旧路径标为不存在；遇到权限错误的部分扫描会保留旧记录。用 `storage index scan` 初始化或刷新索引，用 `storage index search` 搜索，用 `storage index status` 查看各根状态。Dashboard 的“存储”页也可查看和刷新索引。
+
+任务完成后，声明的输出、归档和备份位置会增量写入索引；按任务清理的路径会从索引中标为不存在。索引命中的位置在取件前会重新读取该路径的元数据，若位置已变化便尝试同一文件的其他副本。相同文件名、大小和纳秒修改时间的副本可作为同一候选；同名但元数据不同且没有足够筛选条件时，提交会返回歧义和候选位置。服务器上由人工或其他程序直接改动的文件不会被实时监视，需要重新扫描对应根目录来更新。
+
+```bash
+"$MS" --config "$CFG" storage index status
+"$MS" --config "$CFG" storage index scan --node-id 37
+"$MS" --config "$CFG" storage index search --filename events-v4.h5
+```
+
+The command should normally load `MULTISERVER_INPUTS_JSON` in its code and read the path mapped by the input name. A path-only entry gets a default name from its basename, so the example input can be read as `json.loads(os.environ["MULTISERVER_INPUTS_JSON"])["events-v4.h5"]`. Add an optional `name` only when the program expects a different key. The matching node must list the path under `asset_source_roots` or `file_index_roots`. If more than one node contains the same exact path, submission returns the matching node IDs so the intended copy can be selected with an optional `node_id`. Missing paths and inaccessible candidates are reported before a job is queued. MultiServer validates the declared path, then stages it directly from the source server to the selected worker over SSH, without storing the input payload on the Codex workstation or controller disk. If the selected worker already hosts the input, the scheduler passes its original path in place. Otherwise, it creates a job-specific cache copy, records a cleanup receipt, and removes that copy after the job reaches a terminal state. Failed cleanup is retried by scheduler reconciliation. Source files remain intact. Source-cache cleanup uses `source_input_cleanup_timeout_seconds` from the private cluster configuration, defaulting to 15 seconds and accepting 1–3600. Failed cleanup retries back off for five minutes by default. The scheduler checks all running jobs and handles at most one terminal cleanup or archive follow-up per cycle so unreachable Workers cannot delay fresh queue dispatch. The scheduler launches currently feasible queued work before reconciling terminal follow-ups, so a slow cleanup does not prevent a ready task from starting. After successful execution, declared `outputs` are transferred to the central archive and registered. Worker output cleanup follows the existing archive-before-delete rules. The selected worker must expose an SSH host for staging, and its Weft execution must use the same worker filesystem.
+
+For code that needs to run on a different worker, submit the source repository path and full Git commit. MultiServer resolves the source node and dispatches the pinned snapshot with the task. Dataset and checkpoint locations can be declared in `source_inputs` in the same request:
+
+```yaml
+name: frb-evaluation
+project: frb-v42
+source_workspace:
+  path: /home/Liq/Code/FRB信号检测
+  node_id: "37" # optional when the path and commit identify one node
+git_revision: 0123456789abcdef0123456789abcdef01234567
+command: [python, train.py, --config, configs/eval.yaml]
+source_inputs:
+  - name: events
+    path: /home/Liq/Code/ResearchHub-archive/FRB/events-v4.h5
+outputs: [metrics.json, checkpoint.pt]
+resources:
+  gpu_count: 1
+  cpu_count: 4
+```
+
+`git_revision` must be the full commit ID. The source worktree must be clean, including submodules. Set `source_workspace.path` to the repository subdirectory that should serve as the task working directory. Worker-local snapshots are removed after successful archival; cross-node staged workspaces and Weft exports are removed after the job reaches a terminal state. A failed cleanup is retried by scheduler reconciliation. The source repository remains unchanged. Submission fails before queue insertion when the path is outside configured source roots, the commit is unavailable or dirty, or the source is ambiguous.
+
+When the source is registered as a verified asset, use `input_requirements`. Use `file_requirements` when a file needs to be found by name or path in the central directory index. Use `source_inputs` when Codex already knows the exact path. The standard Codex request contains the task command, resource needs, each input as an absolute server path, and important relative output paths. An optional input name can be supplied when the program expects a specific `MULTISERVER_INPUTS_JSON` key. Submit that declaration through `submit_experiment` (MCP) or `POST /api/jobs`; MultiServer handles worker placement, temporary input copies, result archival and eligible cleanup. Codex should not manually move datasets or intermediate files between servers. The Dashboard submission form accepts the same `source_inputs` JSON array.
 
 At submission, the REST API, direct MCP gateway and CLI now return a placement report. Fixed node, GPU model/count and registered environment requirements are checked against the latest cluster snapshot. A request that cannot fit any known online node is rejected with per-node reasons. If a candidate node is offline or its snapshot is stale, MultiServer keeps the job queued and marks the result as unverified. Queued-job API responses and the Dashboard show whether the task is currently runnable, waiting on load or reservations, or still unverified, with expandable node-level reasons. This report uses cached telemetry for REST requests and does not add SSH probes to Dashboard refreshes.
 
-The code repository itself still needs an existing `working_directory` on the selected worker. MultiServer does not yet accept a code-repository path and stage that workspace to another worker.
 
 通过 `jobs run-next` 为一个可行任务预留资源并启动远程 worker。Worker 在服务器用户态独立运行，日志和状态保存在节点的 `worker_state_dir`，默认位于 `~/.local/state/multiserver/jobs`。用 `jobs status` 轮询状态、`jobs logs` 读取日志、`jobs cancel` 显式发送终止信号。
 参数扫描使用独立 YAML 文件和 `parameters` 网格。命令参数及环境变量中以 `${parameter_name}` 引用扫描值。扫描最多展开 1000 个组合，并在一个 SQLite 事务中全部提交或全部回滚。每个任务保留共同的 `sweep_id`、组合序号和参数值，可从 API、MCP 或队列记录追踪。

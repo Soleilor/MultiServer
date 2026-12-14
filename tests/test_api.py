@@ -72,6 +72,27 @@ class ApiTests(unittest.TestCase):
             422,
         )
 
+    def test_file_index_routes_expose_root_status_and_metadata_search(self):
+        self.client.app.state.config["nodes"]["37"] = {
+            "ssh_host": "ms37", "file_index_roots": ["/data"],
+        }
+        index = self.client.app.state.file_index
+        scan_id = index.begin_scan("37", "/data")
+        index.add_scan_batch("37", "/data", scan_id, [{
+            "path": "/data/model.pt", "kind": "file", "size_bytes": 12,
+            "mtime_ns": 100, "mode": 0o100644,
+        }])
+        index.finish_scan("37", "/data", scan_id, True)
+
+        roots = self.client.get("/api/storage/index/roots", params={"node_id": "37"})
+        search = self.client.get("/api/storage/index/search", params={"filename": "model.pt"})
+
+        self.assertEqual(roots.status_code, 200, roots.text)
+        self.assertEqual(roots.json()[0]["scan_status"], "complete")
+        self.assertEqual(search.status_code, 200, search.text)
+        self.assertEqual(search.json()["items"][0]["path"], "/data/model.pt")
+        self.assertEqual(search.json()["items"][0]["size_bytes"], 12)
+
     def test_registered_asset_storage_summary_api_reports_catalog_scope(self):
         asset = self.client.app.state.assets.register({
             "asset_type": "checkpoint", "project_id": "frb", "canonical_path": "/archive/frb/model.pt",

@@ -1,6 +1,6 @@
 (() => {
   const $ = (selector) => document.querySelector(selector);
-  const state = { page: 'overview', jobs: [], assets: [], assetStorage: null, assetPage: { items: [], total: 0, limit: 50, offset: 0 }, assetRequest: 0, assetSearchTimer: null, nodes: {}, configuredNodes: [], jobState: '', cleanupPlan: null, cleanupHistory: null, busy: false, telemetryHistory: {}, selectedExperimentIds: new Set(), experimentResults: [], oomRetryJobId: null, oomRetryCandidates: [] };
+  const state = { page: 'overview', jobs: [], assets: [], assetStorage: null, assetPage: { items: [], total: 0, limit: 50, offset: 0 }, assetRequest: 0, assetSearchTimer: null, fileIndexRoots: [], fileIndexResults: [], fileIndexQuery: '', nodes: {}, configuredNodes: [], jobState: '', cleanupPlan: null, cleanupHistory: null, busy: false, telemetryHistory: {}, selectedExperimentIds: new Set(), experimentResults: [], oomRetryJobId: null, oomRetryCandidates: [] };
   let clusterRefreshToken = 0;
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   const bytes = (value) => {
@@ -299,6 +299,44 @@
     $('#asset-storage-empty').classList.toggle('hidden',projects.length>0);
     $('#asset-storage-table').innerHTML=projects.map(project=>`<tr><td><div class="primary-cell">${esc(project.project_id||'未分类')}</div></td><td>${project.asset_count}</td><td>${project.verified_asset_count}</td><td>${bytes(project.verified_logical_bytes)}</td><td>${bytes(project.unique_verified_content_bytes)}</td><td>${bytes(project.duplicate_verified_content_bytes)}</td><td>${project.unverified_asset_count} · ${bytes(project.unverified_bytes)}</td></tr>`).join('');
   }
+  function renderFileIndex() {
+    const roots = state.fileIndexRoots || [];
+    const indexedCount = roots.filter(root => root.scan_status === 'complete').length;
+    $('#file-index-caption').textContent = roots.length
+      ? `${indexedCount}/${roots.length} 个目录最近一次扫描完整 · 元数据索引不读取文件内容`
+      : '当前没有配置可索引目录';
+    $('#file-index-roots').innerHTML = roots.map(root => {
+      const updated = root.last_updated_at
+        ? new Date(root.last_updated_at * 1000).toLocaleString()
+        : '尚未扫描';
+      return `<div class="file-index-root"><strong>${esc(root.node_id)} · ${esc(root.scan_status)}</strong><span>${esc(root.root_path)}</span><small>${root.indexed_entries || 0} 条 · 更新 ${esc(updated)}${root.scan_error ? ` · ${esc(root.scan_error)}` : ''}</small></div>`;
+    }).join('');
+    const entries = state.fileIndexResults || [];
+    $('#file-index-empty').classList.toggle('hidden', entries.length > 0);
+    $('#file-index-results').innerHTML = entries.map(item => {
+      const modified = item.mtime_ns ? new Date(item.mtime_ns / 1e6).toLocaleString() : '—';
+      return `<tr><td><div class="primary-cell">${esc(item.name)}</div><div class="secondary-cell">${esc(item.path)}</div></td><td>${esc(item.node_id)}</td><td>${esc(item.kind)}</td><td>${item.size_bytes == null ? '—' : bytes(item.size_bytes)}</td><td>${esc(modified)}</td><td>${esc(item.root_scan?.scan_status || '未知')}</td></tr>`;
+    }).join('');
+  }
+
+  async function loadFileIndexRoots() {
+    state.fileIndexRoots = await api('/api/storage/index/roots');
+    renderFileIndex();
+    if (state.fileIndexRoots.some(root => root.scan_status === 'scanning')) {
+      window.setTimeout(() => { if (state.page === 'storage') void loadFileIndexRoots().catch(() => {}); }, 3000);
+    }
+  }
+
+  async function searchFileIndex() {
+    const query = String($('#file-index-query').value || '').trim();
+    state.fileIndexQuery = query;
+    const params = new URLSearchParams({ limit: '100' });
+    if (query) params.set('query', query);
+    const result = await api(`/api/storage/index/search?${params}`);
+    state.fileIndexResults = result.items || [];
+    renderFileIndex();
+  }
+
   async function loadRegisteredAssetStorage() {
     try { state.assetStorage=await api('/api/storage/assets-summary');renderStorage(); }
     catch(error) { $('#asset-storage-caption').textContent='无法读取登记资产汇总：'+error.message; }
@@ -599,7 +637,7 @@
     } catch (error) { toast(error.message,true); }
     finally { state.busy=false; }
   }
-  function showPage(page) { state.page=page;document.querySelectorAll('.page').forEach(el=>el.classList.toggle('hidden',el.id!==`page-${page}`));document.querySelectorAll('.nav-item').forEach(el=>el.classList.toggle('active',el.dataset.page===page));$('#page-crumb').textContent={overview:'总览',cluster:'计算节点',projects:'科研项目',jobs:'实验任务',experiments:'实验对比',gateway:'Codex Gateway',assets:'研究资产',storage:'存储与清理'}[page];history.replaceState(null,'','#'+page);if(page==='projects')void loadProject(true);if(page==='assets')void loadAssetsPage();if(page==='cluster')void loadClusterHistory(true);if(page==='storage'){void loadCleanupHistory();void loadRegisteredAssetStorage();} }
+  function showPage(page) { state.page=page;document.querySelectorAll('.page').forEach(el=>el.classList.toggle('hidden',el.id!==`page-${page}`));document.querySelectorAll('.nav-item').forEach(el=>el.classList.toggle('active',el.dataset.page===page));$('#page-crumb').textContent={overview:'总览',cluster:'计算节点',projects:'科研项目',jobs:'实验任务',experiments:'实验对比',gateway:'Codex Gateway',assets:'研究资产',storage:'存储与清理'}[page];history.replaceState(null,'','#'+page);if(page==='projects')void loadProject(true);if(page==='assets')void loadAssetsPage();if(page==='cluster')void loadClusterHistory(true);if(page==='storage'){void loadCleanupHistory();void loadRegisteredAssetStorage();void loadFileIndexRoots();} }
   function openDetails(title,body,eyebrow='DETAILS') { stopLogPolling();$('#detail-title').textContent=title;$('#detail-eyebrow').textContent=eyebrow;$('#detail-body').textContent=typeof body==='string'?body:JSON.stringify(body,null,2);$('#detail-dialog').showModal(); }
   let logSession = null;
   function stopLogPolling() {
@@ -715,6 +753,9 @@
   $('#asset-page-prev').addEventListener('click',()=>{state.assetPage.offset=Math.max(0,state.assetPage.offset-state.assetPage.limit);void loadAssetsPage();});
   $('#asset-page-next').addEventListener('click',()=>{state.assetPage.offset+=state.assetPage.limit;void loadAssetsPage();});
   $('#run-next').addEventListener('click',async()=>{try{const result=await api('/api/jobs/run-next',{method:'POST'},true);toast(result.status==='no_feasible_job'?'没有可运行的任务':`任务已在节点 ${result.assigned_node} 启动`);await refreshAll();}catch(error){toast(error.message,true);}});
+  $('#refresh-file-index').addEventListener('click',async()=>{try{await api('/api/storage/index/scan',{method:'POST'},true);toast('已启动目录索引更新');await loadFileIndexRoots();}catch(error){toast(error.message,true);}});
+  $('#search-file-index').addEventListener('click',async()=>{try{await searchFileIndex();}catch(error){toast(error.message,true);}});
+  $('#file-index-query').addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();void searchFileIndex().catch(error=>toast(error.message,true));}});
   $('#preview-cleanup').addEventListener('click',async()=>{try{state.cleanupPlan=await api('/api/storage/cleanup/preview',{method:'POST'},true);renderCleanupPlan();void loadCleanupHistory();const plan=state.cleanupPlan;toast(`已生成预览，可执行清理 ${plan.candidates.length+(plan.worker_cache_candidates||[]).length+(plan.source_snapshots||[]).length} 项，归档暂存只读记录 ${(plan.archive_staging||[]).length} 项`);}catch(error){toast(error.message,true);}});
   $('#apply-cleanup').addEventListener('click',async()=>{const plan=state.cleanupPlan;if(!plan)return;const confirmation=prompt(`此操作仅影响当前精确计划。输入 DELETE ${plan.plan_id} 确认`);if(confirmation===null)return;try{state.cleanupPlan=await api('/api/storage/cleanup/apply',{method:'POST',body:JSON.stringify({plan_id:plan.plan_id,confirmation})},true);renderCleanupPlan();void loadCleanupHistory();toast(`清理状态：${state.cleanupPlan.status}`);await refreshAll();}catch(error){toast(error.message,true);}});
   $('#job-form').addEventListener('submit', async event => {
@@ -745,10 +786,21 @@
       .split(',')
       .map(value => value.trim())
       .filter(Boolean);
+    const sourceWorkspace = String(form.get('source_workspace') || '').trim();
+    const sourceNodeId = String(form.get('source_node_id') || '').trim();
+    const workingDirectory = String(form.get('working_directory') || '').trim();
+    const gitRevision = String(form.get('git_revision') || '').trim();
+    if (Boolean(sourceWorkspace) === Boolean(workingDirectory)) {
+      $('#form-error').textContent = '请填写代码仓库路径或已有运行目录中的一项';
+      return;
+    }
+    if (sourceWorkspace && !/^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(gitRevision)) {
+      $('#form-error').textContent = '代码仓库模式需要填写完整的 Git commit ID';
+      return;
+    }
     const body = {
       name: form.get('name'),
       priority: Number(form.get('priority') || 0),
-      working_directory: form.get('working_directory'),
       command,
       resources,
       project: form.get('project') || null,
@@ -756,11 +808,30 @@
       outputs: relativePaths(form.get('outputs')),
       cleanup_paths: relativePaths(form.get('cleanup_paths')),
     };
+    if (sourceWorkspace) {
+      body.source_workspace = sourceNodeId
+        ? { path: sourceWorkspace, node_id: sourceNodeId }
+        : sourceWorkspace;
+      body.git_revision = gitRevision;
+    } else {
+      body.working_directory = workingDirectory;
+      if (gitRevision) body.git_revision = gitRevision;
+    }
     const rawSourceInputs = String(form.get('source_inputs') || '').trim();
     if (rawSourceInputs) {
       try {
         body.source_inputs = JSON.parse(rawSourceInputs);
         if (!Array.isArray(body.source_inputs)) throw new Error('输入位置必须是 JSON 数组');
+      } catch (error) {
+        $('#form-error').textContent = error.message;
+        return;
+      }
+    }
+    const rawFileRequirements = String(form.get('file_requirements') || '').trim();
+    if (rawFileRequirements) {
+      try {
+        body.file_requirements = JSON.parse(rawFileRequirements);
+        if (!Array.isArray(body.file_requirements)) throw new Error('文件索引条件必须是 JSON 数组');
       } catch (error) {
         $('#form-error').textContent = error.message;
         return;
