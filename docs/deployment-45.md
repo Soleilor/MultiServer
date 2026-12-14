@@ -1,10 +1,10 @@
 # MultiServer on node 45
 
-Latest deployed code: December 14, 2026, commit `319e93a`.
+Latest deployed code: December 14, 2026, commit `88c91bc`.
 
 ## Current deployment
 
-The editable checkout at `/home/Liq/.local/share/multiserver/source` is clean at `319e93a` on `codex/multiserver-v0`. The Python environment imports the package from that checkout. The pre-update tree is backed up at `~/.local/share/multiserver/backups/source-pre-c563d6f-20261214/source`, with an earlier backup at `~/.local/share/multiserver/backups/source-pre-319e93a-20261214/source`. No dependencies changed.
+The editable checkout at `/home/Liq/.local/share/multiserver/source` is clean at `88c91bc` on `codex/multiserver-v0`. The Python environment imports the package from that checkout. Before the December 14 placement-preflight update, affected API, CLI, MCP, queue and Dashboard files were backed up at `~/.local/share/multiserver/backups/pre-placement-preflight-20261214/`. Earlier snapshots are retained at `~/.local/share/multiserver/backups/source-pre-c563d6f-20261214/source` and `~/.local/share/multiserver/backups/source-pre-319e93a-20261214/source`. No dependencies changed.
 
 On December 14, 2026, the Dashboard/API and scheduler updates were deployed while the queue had no queued or running jobs. The initial scheduler launch exposed a SQL binding-count error in cleanup retry selection. Commit `319e93a` corrected it, and the scheduler process remained alive on a subsequent check. API health returned `ok`; all eight configured nodes (198, 213, 36, 37, 39, 43, 45 and bed0) reported online. `/api/jobs?limit=1000` returned HTTP 200 in about 0.11 seconds. The cluster endpoint returns the latest cached telemetry immediately and refreshes node telemetry in the background. The live queue contains 93 cancelled, 61 failed and 145 succeeded records, with no queued or running tasks.
 
@@ -12,7 +12,7 @@ The Dashboard job-list routes now read SQLite without performing remote reconcil
 
 ## Remaining workflow gaps
 
-The current node 45 deployment resolves and stages exact data paths, but `working_directory` still names a directory that must already exist on the selected worker. MultiServer does not yet accept a code-repository path and stage that workspace to another worker. The placement preflight and Dashboard queue-reason update described below are in the local source and await production rollout.
+The node 45 deployment resolves and stages exact data paths, but `working_directory` still names a directory that must already exist on the selected worker. MultiServer does not yet accept a code-repository path and stage that workspace to another worker.
 
 The archive failover implementation is deployed in code, but the private node 45 configuration currently has only the primary `storage.root` and no `fallbacks`. Publication failover to the node 37 archive is therefore not enabled. The existing archive root and asset locations remain unchanged.
 
@@ -365,4 +365,4 @@ Commit `07c9150` was deployed to node 45. API and scheduler sessions restarted w
 
 The local source now returns a placement report on REST, direct MCP, CLI and parameter-sweep submissions. It rejects a request when the latest known online nodes cannot satisfy its fixed GPU count or model, node restriction, required environment, CPU total, memory total, or input-asset locality. Offline or stale nodes remain `unverified` so transient reachability does not produce a false rejection. Current GPU utilization, task reservations, CPU load, available memory and scratch space are reported as temporary wait reasons. The Dashboard job list reads the cached cluster snapshot and reservation table, then displays a summary and expandable per-node reasons. It does not perform remote reconciliation or add a per-node SSH probe to refresh the queue.
 
-This source update was syntax-checked locally on December 14, 2026. The Python test suite was not run. The latest recorded node 45 deployment remains commit `319e93a`; production rollout and live API verification are still pending. Source-workspace location and staging remain unimplemented.
+The update was syntax-checked locally on December 14, 2026. The Python test suite was not run. Commit `88c91bc` was deployed to node 45 after confirming the queue had no queued or running tasks. Only the API tmux pane was restarted; scheduler PID `747975` remained running. All eight enabled nodes reported online. API health returned `ok`; `/api/jobs?limit=1000` returned 299 records in about 0.27 seconds. A non-mutating submission with an impossible 1,000-GPU requirement returned HTTP 422 with `placement_impossible`, and queue counts were unchanged. The Dashboard serves the updated JavaScript. A queue containing an actually waiting task was not present, so the live rendered wait-reason state has not been observed. Source-workspace location and staging remain unimplemented.
