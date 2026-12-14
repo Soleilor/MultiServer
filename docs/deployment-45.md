@@ -297,6 +297,10 @@ On December 14, 2026, node 45 gained pre-enqueue resolution for job inputs. The 
 
 After restart, `/api/health` returned `ok`, and live OpenAPI included `input_requirements`. A REST submission with a unique nonexistent filename returned `input_resolution_failed` with reason `missing`; queued and running counts remained zero. A non-mutating lookup resolved a unique verified SHA-256 through the production catalog. The production CLI rejected another missing-file request without changing the queue. A fresh local REST-backed MCP process advertised the new selector schema and forwarded a structured missing-asset error. The local full Python suite passed 251 tests. No production experiment was submitted. The node 45 MCP server is the REST API; Codex starts its MCP adapter locally from the repository.
 
+## Configurable API bind address
+
+On December 14, 2026, commit `1ac6bf4` removed the live control host address from the API runner and user systemd template. The API runner and unit now read `MULTISERVER_API_HOST` from the private `~/.config/multiserver/runtime.env`; port defaults to `8766`. Node 45 has a mode-0600 runtime file setting `10.10.0.45:8766`. Only the API session restarted. The health endpoint returned `ok`, and the listener remained reachable on the configured address. The scheduler and currently running experiment workers were not restarted. The deployment-template tests passed.
+
 ## Server path inputs
 
 The MultiServer code supports declaring exact server-side input locations with `source_inputs`. The live node 45 configuration allows `/home/Liq` on nodes 36/37/39/43/45, `/home/liqing` on 213, `/home/liq` on 198 and `/mnt/yanglab-public/zyz/frb` on bed0. The API exposes the `source_inputs` field and checks the declared location against these roots before queue insertion.
