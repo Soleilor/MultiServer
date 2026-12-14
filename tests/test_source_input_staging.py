@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import call, patch
 
-from multiserver.cli import prepare_worker_source_inputs, refresh_job, stream_remote_input
+from multiserver.cli import cleanup_worker_source_inputs, prepare_worker_source_inputs, refresh_job, stream_remote_input
 from multiserver.jobs import JobQueue
 
 
@@ -73,6 +73,18 @@ class SourceInputStagingTests(unittest.TestCase):
         self.assertEqual(manifest[0]["path"], "/archive/data/events.h5")
         stream.assert_called_once()
 
+    def test_source_input_cleanup_timeout_can_be_configured(self):
+        config = dict(self.config, source_input_cleanup_timeout_seconds=123)
+        job = {
+            "job_id": "job-custom-timeout", "assigned_node": "worker",
+            "spec": {"source_inputs": [{
+                "name": "events", "node_id": "source", "path": "/archive/events.h5",
+            }]},
+        }
+        with patch("multiserver.cli.call_endpoint", return_value={"deleted": True}) as endpoint:
+            cleanup_worker_source_inputs(config, job, config["nodes"]["worker"])
+        self.assertEqual(endpoint.call_args.kwargs["timeout"], 123)
+
     def test_terminal_job_reconciles_exact_job_cache_cleanup(self):
         job = self.queue.submit({
             "name": "cleanup-input", "source_inputs": [
@@ -93,7 +105,7 @@ class SourceInputStagingTests(unittest.TestCase):
         endpoint.assert_called_once_with(
             "worker-host", "cleanup_source_cache", password=None,
             root=self.config["nodes"]["worker"]["worker_asset_cache"],
-            job_id=job["job_id"], timeout=3600,
+            job_id=job["job_id"], timeout=60,
         )
 
 

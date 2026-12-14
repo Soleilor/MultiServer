@@ -50,5 +50,6 @@
   },
   "scheduler": {
     "max_shared_gpu_utilization_percent": 50
-  }
+  },
+  "source_input_cleanup_timeout_seconds": 60
 }

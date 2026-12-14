@@ -894,6 +894,34 @@ class JobQueueTests(unittest.TestCase):
         next_selected = self.queue.list_reconciliation_candidates(limit=1)[0]
         self.assertNotEqual(next_selected["job_id"], selected["job_id"])
 
+    def test_scheduler_launches_queued_work_before_terminal_cleanup(self):
+        terminal = self.queue.submit({
+            "name": "terminal-cleanup", "source_inputs": [{
+                "name": "events", "node_id": "source", "path": "/archive/events.h5",
+            }],
+        })
+        self.queue.reserve_next({"worker": {
+            "status": "online", "cpu_count": 4,
+            "memory": {"MemAvailable": 4096},
+            "disks": [{"available_bytes": 4096}], "gpus": [],
+        }})
+        self.queue.start(terminal["job_id"], "worker", 123, "/tmp/state", "/tmp/log")
+        self.queue.finish(terminal["job_id"], "failed")
+
+        class StopScheduler(Exception):
+            pass
+
+        with patch("multiserver.cli.run_next_job", side_effect=[
+            {"state": "running", "job_id": "new-job", "assigned_node": "worker"},
+            StopScheduler(),
+        ]):
+            with patch("multiserver.cli.refresh_job") as refresh:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(StopScheduler):
+                        scheduler_loop({"nodes": {}}, self.queue.database, interval=1)
+        refresh.assert_not_called()
+        self.assertEqual(self.queue.get(terminal["job_id"])["source_input_cleanup_status"], "pending")
+
     def test_scheduler_continues_after_a_worker_reconciliation_error(self):
         jobs = [self.queue.submit({"name": "running-" + str(index)}) for index in range(2)]
         with self.queue._connect() as connection:

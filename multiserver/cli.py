@@ -244,11 +244,14 @@ def cleanup_worker_source_inputs(config, job, node, password=None, raise_errors=
     if not job["spec"].get("source_inputs") or not job.get("assigned_node"):
         return {"deleted": True, "status": "not_requested"}
     try:
+        timeout = config.get("source_input_cleanup_timeout_seconds", 60)
+        if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 3600:
+            raise ValueError("source_input_cleanup_timeout_seconds must be an integer from 1 to 3600")
         result = call_endpoint(
             node.get("ssh_host") or node.get("weft_host"), "cleanup_source_cache",
             password=password_for_node(config, job["assigned_node"], password),
             root=node.get("worker_asset_cache", "~/.cache/multiserver/assets"),
-            job_id=job["job_id"], timeout=3600,
+            job_id=job["job_id"], timeout=timeout,
         )
         return dict(result, status="cleaned")
     except Exception as exc:
@@ -621,6 +624,15 @@ def scheduler_loop(config, database, interval=20, password=None, stop_when_idle=
                 print(json.dumps({"event": "config_reload_error", "error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
                 time.sleep(interval)
                 continue
+        started = None
+        try:
+            started = run_next_job(config, queue, password=password)
+            if started.get("state") == "running":
+                print(json.dumps({"event": "job_started", "job_id": started["job_id"], "node": started["assigned_node"]}), flush=True)
+                continue
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(json.dumps({"event": "scheduler_error", "error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+
         for job in queue.list_reconciliation_candidates(
             limit=1000, include_mlflow=bool(config.get("mlflow")),
         ):
@@ -641,15 +653,9 @@ def scheduler_loop(config, database, interval=20, password=None, stop_when_idle=
                         "job_id": job["job_id"],
                         "error": str(exc),
                     }, ensure_ascii=False), file=sys.stderr, flush=True)
-        try:
-            started = run_next_job(config, queue, password=password)
-            if started.get("state") == "running":
-                print(json.dumps({"event": "job_started", "job_id": started["job_id"], "node": started["assigned_node"]}), flush=True)
-                continue
-            if stop_when_idle:
-                return started
-        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-            print(json.dumps({"event": "scheduler_error", "error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+
+        if stop_when_idle and started is not None:
+            return started
         time.sleep(interval)
 
 
