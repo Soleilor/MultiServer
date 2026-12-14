@@ -30,6 +30,7 @@ Post-deployment checks returned API health `ok`, imported the newly added input-
 The node 45 archive root `/home/Liq/MultiServer-archive` is mode `0755`, so other accounts can traverse and read published files. The incomplete `.staging` directory remains mode `0700` for `liq`. No permission changes were made during this deployment.
 
 A read-only source parity check at 16:43 CST on December 14 found node 45 checkout `07c9150`, clean and four commits behind GitHub `87a8b92`; the installed package imports from that checkout. API health was `ok` and API/scheduler tmux sessions were present. The last successful queue read reported one queued task, zero running tasks and no pending archive/cleanup follow-ups; the next full list request timed out. No deployment or restart was performed. Recheck the queue immediately before applying the Dashboard input-path and CLI updates.
+A later read-only check at 16:48 found four queued tasks and no running tasks. One succeeded record also has MLflow sync pending and an older failed artifact archive. Deployment remains deferred until those queue/follow-up conditions are rechecked and resolved; no task was changed.
 
 This document tracks the full ResearchHub objective. The current platform is a usable early control plane, not a complete V1. Status terms describe implementation and evidence, not aspirational plans.
 
