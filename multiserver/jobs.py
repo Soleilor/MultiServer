@@ -57,9 +57,11 @@ class JobQueue:
             )""")
             connection.execute("CREATE INDEX IF NOT EXISTS cache_leases_active_hash ON cache_leases(state, sha256)")
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(jobs)")}
+            archive_timestamp_added = "artifact_archive_updated_at" not in columns
             for name, kind in (
                 ("remote_state_path", "TEXT"), ("log_path", "TEXT"),
                 ("artifact_archive_status", "TEXT NOT NULL DEFAULT 'not_requested'"),
+                ("artifact_archive_updated_at", "REAL"),
                 ("artifact_run_id", "TEXT"), ("artifact_error", "TEXT"),
                 ("mlflow_status", "TEXT NOT NULL DEFAULT 'not_configured'"),
                 ("mlflow_run_id", "TEXT"), ("mlflow_error", "TEXT"),
@@ -80,6 +82,11 @@ class JobQueue:
             ):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
+            if archive_timestamp_added:
+                connection.execute(
+                    "UPDATE jobs SET artifact_archive_updated_at=updated_at "
+                    "WHERE artifact_archive_status='uploading'"
+                )
             connection.execute("CREATE INDEX IF NOT EXISTS jobs_priority_created ON jobs(state,priority DESC,created_at,job_id)")
             connection.execute("CREATE INDEX IF NOT EXISTS jobs_reconcile_order ON jobs(state,last_reconciled_at,updated_at,created_at)")
             connection.execute("""CREATE TABLE IF NOT EXISTS reservations (
@@ -706,9 +713,10 @@ class JobQueue:
         if status not in allowed:
             raise ValueError("Invalid artifact archive state: " + status)
         with self._connect() as connection:
+            now = time.time()
             cursor = connection.execute(
-                "UPDATE jobs SET artifact_archive_status=?,artifact_run_id=?,artifact_error=?,updated_at=? WHERE job_id=?",
-                (status, run_id, error, time.time(), job_id),
+                "UPDATE jobs SET artifact_archive_status=?,artifact_archive_updated_at=?,artifact_run_id=?,artifact_error=?,updated_at=? WHERE job_id=?",
+                (status, now, run_id, error, now, job_id),
             )
             if cursor.rowcount != 1:
                 raise ValueError(f"Unknown job ID: {job_id}")
@@ -732,7 +740,9 @@ class JobQueue:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT state,artifact_archive_status,updated_at FROM jobs WHERE job_id=?",
+                "SELECT state,artifact_archive_status,"
+                "COALESCE(artifact_archive_updated_at,updated_at) AS archive_updated_at "
+                "FROM jobs WHERE job_id=?",
                 (job_id,),
             ).fetchone()
             if row is None:
@@ -741,14 +751,14 @@ class JobQueue:
             claimable = row["state"] == "succeeded" and row["artifact_archive_status"] != "uploaded"
             lease_active = (
                 row["artifact_archive_status"] == "uploading"
-                and now - row["updated_at"] < stale_after_seconds
+                and now - row["archive_updated_at"] < stale_after_seconds
             )
             if not claimable or lease_active:
                 connection.commit()
                 return False
             connection.execute(
-                "UPDATE jobs SET artifact_archive_status='uploading',artifact_error=NULL,updated_at=? WHERE job_id=?",
-                (now, job_id),
+                "UPDATE jobs SET artifact_archive_status='uploading',artifact_archive_updated_at=?,artifact_error=NULL,updated_at=? WHERE job_id=?",
+                (now, now, job_id),
             )
             connection.commit()
             return True

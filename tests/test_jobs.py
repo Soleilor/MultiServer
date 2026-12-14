@@ -689,6 +689,22 @@ class JobQueueTests(unittest.TestCase):
         self.queue.set_artifact_archive(job["job_id"], "failed", error="retry")
         self.assertTrue(self.queue.claim_artifact_archive(job["job_id"]))
 
+    def test_mlflow_updates_do_not_extend_artifact_archive_lease(self):
+        job = self.queue.submit({"name": "archive-lease-mlflow", "outputs": ["metrics.json"]})
+        with self.queue._connect() as connection:
+            connection.execute("UPDATE jobs SET state='succeeded' WHERE job_id=?", (job["job_id"],))
+        self.assertTrue(self.queue.claim_artifact_archive(job["job_id"]))
+        uploading = self.queue.set_artifact_archive(job["job_id"], "uploading")
+        self.queue.set_mlflow_sync(job["job_id"], "pending")
+        self.assertFalse(self.queue.claim_artifact_archive(job["job_id"]))
+        with self.queue._connect() as connection:
+            connection.execute(
+                "UPDATE jobs SET artifact_archive_updated_at=?,updated_at=? WHERE job_id=?",
+                (time.time() - 901, time.time(), job["job_id"]),
+            )
+        self.assertTrue(self.queue.claim_artifact_archive(job["job_id"]))
+        self.assertEqual(uploading["artifact_archive_status"], "uploading")
+
     def test_rejects_absolute_and_traversing_output_paths(self):
         for output in ("/tmp/result.pt", "../result.pt"):
             with self.assertRaisesRegex(ValueError, "safe relative path"):

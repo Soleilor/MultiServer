@@ -849,6 +849,8 @@ def sync_mlflow_run(config, queue, job, password=None):
         if job["created_at"] < sync_after:
             return queue.set_mlflow_sync(job["job_id"], "skipped")
     if job["state"] == "succeeded" and job["spec"].get("outputs") and job.get("artifact_archive_status") != "uploaded":
+        if job.get("mlflow_status") == "pending":
+            return job
         return queue.set_mlflow_sync(job["job_id"], "pending")
     if job.get("mlflow_status") == "synced":
         return job

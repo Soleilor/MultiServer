@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from multiserver.cli import refresh_job, scheduler_loop
+from multiserver.cli import refresh_job, scheduler_loop, sync_mlflow_run
 from multiserver.jobs import JobQueue
 from multiserver.mlflow_tracking import MlflowClient
 
@@ -71,6 +71,20 @@ class MlflowTrackingTests(unittest.TestCase):
             self.assertEqual(seen["lookup"], ("4", job["job_id"]))
             self.assertEqual(seen["logged"][1]["git_revision"], "a" * 40)
             self.assertEqual(seen["finished"], ("run-existing", "succeeded"))
+
+    def test_pending_mlflow_status_does_not_rewrite_job_timestamp_while_archive_waits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            queue = JobQueue(Path(directory) / "jobs.sqlite3")
+            job = queue.submit({"name": "archive-pending", "outputs": ["metrics.json"]})
+            with queue._connect() as connection:
+                connection.execute("UPDATE jobs SET state='succeeded' WHERE job_id=?", (job["job_id"],))
+            queue.set_artifact_archive(job["job_id"], "uploading")
+            config = {"mlflow": {"tracking_uri": "https://mlflow.example"}}
+            first = sync_mlflow_run(config, queue, queue.get(job["job_id"]))
+            updated_at = first["updated_at"]
+            second = sync_mlflow_run(config, queue, first)
+            self.assertEqual(first["mlflow_status"], "pending")
+            self.assertEqual(second["updated_at"], updated_at)
 
     def test_jobs_before_tracking_cutoff_are_marked_skipped(self):
         with tempfile.TemporaryDirectory() as directory:
