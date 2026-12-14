@@ -925,7 +925,13 @@ class CleanupManager:
         lsof = shutil.which("lsof")
         fuser = shutil.which("fuser")
         if lsof:
-            result = subprocess.run([lsof, "-t", "--", str(path)], capture_output=True, text=True)
+            try:
+                result = subprocess.run(
+                    [lsof, "-t", "--", str(path)], capture_output=True,
+                    text=True, timeout=5,
+                )
+            except subprocess.TimeoutExpired:
+                raise ValueError("timed out while verifying active file handles") from None
             if result.returncode == 0 and result.stdout.strip():
                 raise ValueError("file is open by a process")
             if result.returncode not in (0, 1):

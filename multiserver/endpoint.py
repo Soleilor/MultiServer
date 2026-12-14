@@ -1739,7 +1739,13 @@ def _ensure_cache_file_closed(path):
     lsof = shutil.which("lsof")
     fuser = shutil.which("fuser")
     if lsof:
-        result = subprocess.run([lsof, "-t", "--", str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        try:
+            result = subprocess.run(
+                [lsof, "-t", "--", str(path)], stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, universal_newlines=True, timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError("timed out while verifying active cache file handles") from None
         if result.returncode == 0 and result.stdout.strip():
             raise ValueError("cache file is open by a process")
         if result.returncode not in (0, 1):
