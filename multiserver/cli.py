@@ -818,6 +818,7 @@ def scheduler_loop(config, database, interval=20, password=None, stop_when_idle=
             limit=1000,
             include_mlflow=bool(config.get("mlflow")),
             source_cleanup_retry_seconds=config.get("source_input_cleanup_retry_seconds", 300),
+            artifact_archive_retry_seconds=config.get("artifact_archive_retry_seconds", 300),
         )
         running_jobs = [job for job in candidates if job["state"] == "running"]
         terminal_followups = [job for job in candidates if job["state"] != "running"]

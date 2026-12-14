@@ -349,6 +349,7 @@ class JobQueue:
 
     def list_reconciliation_candidates(
         self, limit=1000, include_mlflow=False, source_cleanup_retry_seconds=300,
+        artifact_archive_retry_seconds=300,
     ):
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
@@ -358,11 +359,21 @@ class JobQueue:
                 or isinstance(source_cleanup_retry_seconds, bool)
                 or source_cleanup_retry_seconds < 1):
             raise ValueError("source_cleanup_retry_seconds must be a positive integer")
+        if (not isinstance(artifact_archive_retry_seconds, int)
+                or isinstance(artifact_archive_retry_seconds, bool)
+                or artifact_archive_retry_seconds < 1):
+            raise ValueError("artifact_archive_retry_seconds must be a positive integer")
         candidate_filter = """
             state='running'
             OR (state='succeeded' AND (
                 (json_array_length(COALESCE(json_extract(spec_json, '$.outputs'), '[]')) > 0
-                    AND artifact_archive_status != 'uploaded')
+                    AND (
+                        artifact_archive_status IN ('pending','not_requested')
+                        OR (artifact_archive_status='failed'
+                            AND COALESCE(artifact_archive_updated_at, 0) <= ?)
+                        OR (artifact_archive_status='uploading'
+                            AND COALESCE(artifact_archive_updated_at, 0) <= ?)
+                    ))
                 OR (source_snapshot_path IS NOT NULL AND source_snapshot_status != 'cleaned')
                     OR cleanup_status IN ('pending','running','failed')
                 OR (? AND mlflow_status NOT IN ('synced','skipped'))
@@ -380,6 +391,8 @@ class JobQueue:
                 "ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, "
                 "COALESCE(last_reconciled_at, updated_at), created_at, job_id LIMIT ?",
                 (
+                    time.time() - artifact_archive_retry_seconds,
+                    time.time() - max(900, artifact_archive_retry_seconds),
                     include_mlflow,
                     time.time() - source_cleanup_retry_seconds,
                     include_mlflow,
