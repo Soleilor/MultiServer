@@ -5,7 +5,7 @@ Repository: `Soleilor/MultiServer`, branch `codex/multiserver-v0`
 
 ## Current state
 
-Commit `4d53d0a` is deployed on node 45. The API health endpoint returns `ok`, and the API and scheduler run from the updated source checkout. There are no queued or running jobs. Two succeeded node 43 jobs still have failed archive follow-ups because their declared output directories no longer exist on node 43. The scheduler has retried both and retained the error state. The first job also has cleanup pending, and its files have not been deleted.
+Commit `9eaf0ac` is deployed on node 45. The API health endpoint returns `ok`, and the API and scheduler were restarted from the updated source checkout. The queue has no queued or running jobs. Two succeeded node 43 jobs still have failed archive follow-ups because their declared output paths no longer exist on node 43. The Worker now reports this as `Declared output does not exist` instead of a raw `FileNotFoundError`. The scheduler retried both and retained the failure state. The first job also has cleanup pending, and its files have not been deleted.
 
 The per-server file index is restricted to 30 explicitly configured FRB roots on nodes 36, 37, 39, 43, 45, 213 and bed0. All 30 scans completed. The central index contains 952,528 path-metadata rows and no entries outside those configured roots. Previous broad-root metadata was removed from the active index after saving `/home/Liq/.local/share/multiserver/jobs.sqlite3.before-frb-index-20261214` on node 45. No server files were deleted. Node 198 has no FRB root configured because the existing inventory contained no FRB-named path there.
 
