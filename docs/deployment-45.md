@@ -1,14 +1,18 @@
 # MultiServer on node 45
 
-Latest deployed code: December 14, 2026, commit `34fe1ec`.
+Latest deployed code: December 14, 2026, commit `dc083c2`.
 
 ## Current deployment
 
-The editable checkout at `/home/Liq/.local/share/multiserver/source` is clean at `34fe1ec` on `codex/multiserver-v0`. The Python environment imports the package from that checkout. Before the December 14 placement-preflight update, affected API, CLI, MCP, queue and Dashboard files were backed up at `~/.local/share/multiserver/backups/pre-placement-preflight-20261214/`. Earlier snapshots are retained at `~/.local/share/multiserver/backups/source-pre-c563d6f-20261214/source` and `~/.local/share/multiserver/backups/source-pre-319e93a-20261214/source`. No dependencies changed.
+The editable checkout at `/home/Liq/.local/share/multiserver/source` is clean at `dc083c2` on `codex/multiserver-v0`. The Python environment imports the package from that checkout. Before the December 14 placement-preflight update, affected API, CLI, MCP, queue and Dashboard files were backed up at `~/.local/share/multiserver/backups/pre-placement-preflight-20261214/`. Earlier snapshots are retained at `~/.local/share/multiserver/backups/source-pre-c563d6f-20261214/source` and `~/.local/share/multiserver/backups/source-pre-319e93a-20261214/source`. No dependencies changed.
 
 On December 14, 2026, the Dashboard/API and scheduler updates were deployed while the queue had no queued or running jobs. The initial scheduler launch exposed a SQL binding-count error in cleanup retry selection. Commit `319e93a` corrected it, and the scheduler process remained alive on a subsequent check. API health returned `ok`; all eight configured nodes (198, 213, 36, 37, 39, 43, 45 and bed0) reported online. `/api/jobs?limit=1000` returned HTTP 200 in about 0.11 seconds. The cluster endpoint returns the latest cached telemetry immediately and refreshes node telemetry in the background. The live queue contains 93 cancelled, 61 failed and 145 succeeded records, with no queued or running tasks.
 
-The Dashboard job-list routes now read SQLite without performing remote reconciliation. The scheduler owns worker polling and cleanup. Source-input cleanup attempts default to a 15-second timeout, failed attempts wait five minutes before retrying, and each scheduler cycle reconciles all running jobs plus at most one terminal follow-up. Five historical source-cache cleanup records remain failed after SSH timeouts to node 43, so deletion of those worker copies is unverified.
+The Dashboard job-list routes now read SQLite without performing remote reconciliation. The scheduler owns worker polling and cleanup. Source-input cleanup attempts default to a 15-second timeout, failed attempts wait five minutes before retrying, and each scheduler cycle reconciles all running jobs plus at most one terminal follow-up. The initial rollout recorded five failed source-cache cleanup attempts. After the follow-up fix below, the live database reports no failed source-input cleanup records.
+
+## Job input cache cleanup — December 14, 2026
+
+Commit `dc083c2` was deployed after confirming the production queue had no queued or running jobs. API health returned `ok`, the scheduler stayed active, and the live reconciliation-candidate query completed successfully. Cleanup of a per-job source-input cache no longer starts `fuser` once per file. The scheduler only requests this cleanup before worker launch or after a terminal job state. On node 43, all three affected terminal job records now show `source_input_cleanup_status=cleaned`; their task-specific cache directories are absent. The check found zero `lsof` and zero `fuser` processes. Their removed cache files totaled about 2.50 GiB by the earlier directory-size measurements. Node 43 still reports 91 GiB free on `/home`.
 
 ## Remaining workflow gaps
 

@@ -5,7 +5,7 @@ Repository: `Soleilor/MultiServer`, branch `codex/multiserver-v0`
 
 ## Current state
 
-Commit `9eaf0ac` is deployed on node 45. The API health endpoint returns `ok`, and the API and scheduler were restarted from the updated source checkout. The queue has no queued or running jobs. Two succeeded node 43 jobs still have failed archive follow-ups because their declared output paths no longer exist on node 43. The Worker now reports this as `Declared output does not exist` instead of a raw `FileNotFoundError`. The scheduler retried both and retained the failure state. The first job also has cleanup pending, and its files have not been deleted.
+Commit `dc083c2` is deployed on node 45. The API health endpoint returns `ok`, and the API and scheduler were restarted from the updated source checkout. The live scheduler reconciliation query succeeds. On node 43, the three previously failing terminal source-cache cleanup records now show `cleaned`; their task-specific cache directories are absent, and no `lsof` or `fuser` processes remain. The queue has no queued or running jobs. Two succeeded node 43 jobs still have failed archive follow-ups because their declared output paths no longer exist on node 43. The Worker now reports this as `Declared output does not exist` instead of a raw `FileNotFoundError`. The scheduler retried both and retained the failure state. Job `1ff13fa2-bd8f-402a-adcc-3f117807343e` still has worker-output cleanup pending because its declared files are missing, while its separate source-input cache cleanup is complete.
 
 The per-server file index is restricted to 30 explicitly configured FRB roots on nodes 36, 37, 39, 43, 45, 213 and bed0. All 30 scans completed. The central index contains 952,528 path-metadata rows and no entries outside those configured roots. Previous broad-root metadata was removed from the active index after saving `/home/Liq/.local/share/multiserver/jobs.sqlite3.before-frb-index-20261214` on node 45. No server files were deleted. Node 198 has no FRB root configured because the existing inventory contained no FRB-named path there.
 
@@ -21,7 +21,7 @@ For an unregistered input, Codex can submit the task together with the file or d
 
 At dispatch, MultiServer stages the source directly from its server to the selected Worker, or reuses the original path when the Worker is also the source. The controller and Codex workstation do not store the payload. Task code reads the resolved path from `MULTISERVER_INPUTS_JSON`. MultiServer preserves the original and cleans only that job's staged copy after termination. Important outputs still need to be listed in `outputs` for verified central archival. Extra disposable relative paths must be listed individually in `cleanup_paths`.
 
-This path-based input flow is available through REST, MCP, CLI YAML and the Dashboard form. Registered assets can still be selected with `input_requirements` or explicit asset IDs. The full ResearchHub objective remains in progress; node 43 cleanup timeouts and the lack of a production path-only task smoke remain open verification items.
+This path-based input flow is available through REST, MCP, CLI YAML and the Dashboard form. Registered assets can still be selected with `input_requirements` or explicit asset IDs. The full ResearchHub objective remains in progress; a production path-only task smoke remains an open verification item.
 
 ## Earlier rollout history on 2026-12-14
 
