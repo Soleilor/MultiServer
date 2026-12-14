@@ -846,8 +846,6 @@ def capture_job_cleanup_manifest(data):
     if not roots:
         raise ValueError("At least one managed temporary root is required")
     paths = []
-    handle_candidates = []
-    candidate_identities = {}
     for relative_text in data.get("relative_paths", []):
         relative = Path(relative_text)
         if not relative_text or relative.is_absolute() or ".." in relative.parts or relative.as_posix() != relative_text:
@@ -864,20 +862,15 @@ def capture_job_cleanup_manifest(data):
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
                 raise ValueError("Cleanup target is not an exclusively owned regular file: " + str(target))
             identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-            handle_candidates.append(target)
-            candidate_identities[target] = identity
+            current = target.lstat()
+            if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != identity:
+                raise ValueError("Cleanup target changed during inspection: " + str(target))
             item.update({"device": info.st_dev, "inode": info.st_ino,
                          "size_bytes": info.st_size, "mtime_ns": info.st_mtime_ns,
                          "status": "ready"})
         else:
             item["status"] = "ready"
         paths.append(item)
-    _ensure_cache_files_closed(handle_candidates)
-    for target, identity in candidate_identities.items():
-        current = target.lstat()
-        current_identity = (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
-        if current_identity != identity:
-            raise ValueError("Cleanup target changed during inspection: " + str(target))
     return {"manifest": paths}
 
 
@@ -913,14 +906,6 @@ def cleanup_job_files(data):
         except (OSError, ValueError, KeyError) as error:
             result["error"] = str(error)
         results.append(result)
-
-    if candidates:
-        try:
-            _ensure_cache_files_closed([candidate[0] for candidate in candidates])
-        except (OSError, ValueError) as error:
-            for _, _, result, _ in candidates:
-                result["error"] = str(error)
-            return {"results": results, "deleted_count": sum(item["deleted"] for item in results)}
 
     for path, item, result, expected in candidates:
         try:
