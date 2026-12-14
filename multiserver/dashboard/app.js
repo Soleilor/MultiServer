@@ -727,6 +727,16 @@
       outputs: relativePaths(form.get('outputs')),
       cleanup_paths: relativePaths(form.get('cleanup_paths')),
     };
+    const rawSourceInputs = String(form.get('source_inputs') || '').trim();
+    if (rawSourceInputs) {
+      try {
+        body.source_inputs = JSON.parse(rawSourceInputs);
+        if (!Array.isArray(body.source_inputs)) throw new Error('输入位置必须是 JSON 数组');
+      } catch (error) {
+        $('#form-error').textContent = error.message;
+        return;
+      }
+    }
     const requiredEnvironment = String(form.get('required_environment') || '').trim();
     if (requiredEnvironment) body.required_environment = requiredEnvironment;
     const rawParameters = String(form.get('parameters') || '').trim();
