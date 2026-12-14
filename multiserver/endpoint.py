@@ -1299,6 +1299,21 @@ def published(directory, manifest):
     return True
 
 
+def archive_capacity(root):
+    configured = Path(root).expanduser()
+    if not configured.is_absolute() or ".." in configured.parts:
+        raise ValueError("Archive root must be an absolute path without traversal")
+    candidate = configured
+    while not candidate.exists():
+        parent = candidate.parent
+        if parent == candidate:
+            raise ValueError("No existing parent directory for archive root")
+        candidate = parent
+    if candidate.is_symlink():
+        raise ValueError("Archive capacity path cannot traverse a symlink")
+    return inventory([str(candidate)], [])[0]
+
+
 def cache_inventory(root, cutoff):
     root = Path(root).expanduser()
     if not root.is_absolute() or root.resolve() != root:
@@ -1436,6 +1451,8 @@ def _ensure_cache_file_closed(path):
 def dispatch(operation, data):
     if operation == "inventory":
         return inventory(data["roots"], data["usage_paths"])
+    if operation == "archive_capacity":
+        return archive_capacity(data["root"])
     if operation == "cache_inventory":
         return cache_inventory(data["root"], data["cutoff"])
     if operation == "preview_asset_cache_cleanup":
@@ -1476,6 +1493,27 @@ def dispatch(operation, data):
         return cleanup_source_cache(data)
     if operation == "preview_archive_staging":
         return preview_archive_staging(data)
+    if operation == "archive_staging_status":
+        root = Path(data["root"])
+        stage_root = root / ".staging"
+        stage_parent = stage_root / data["run_id"]
+        stage = stage_parent / data["stage_key"]
+        if not stage.exists():
+            return {"exists": False, "remaining_bytes": sum(item["bytes"] for item in data["manifest"]["files"])}
+        marker = stage / ".expected.json"
+        if any(path.is_symlink() for path in (root, stage_root, stage_parent, stage, marker)):
+            raise ValueError("Archive staging path is unsafe")
+        if not marker.is_file():
+            raise ValueError("Archive staging has no expected manifest")
+        expected = json.dumps(data["manifest"], sort_keys=True)
+        if marker.read_text() != expected:
+            raise ValueError("Archive staging contains a different manifest")
+        remaining_bytes = 0
+        for item in data["manifest"]["files"]:
+            path = resolve_file(stage, item["path"]) if (stage / item["path"]).exists() else None
+            current_size = path.stat().st_size if path else 0
+            remaining_bytes += max(0, item["bytes"] - current_size)
+        return {"exists": True, "remaining_bytes": remaining_bytes}
     if operation == "prepare_backup_path":
         return prepare_backup_path(data)
     if operation == "inspect_backup_file":

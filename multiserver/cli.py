@@ -35,6 +35,7 @@ from .weft_backend import WeftBackend
 from .node_registry import NodeRegistry
 from .oom import analyze_gpu_oom
 from .credentials import password_for_node
+from .archive_storage import storage_targets, target_for_path, choose_target
 from .input_requirements import resolve_job_inputs
 from .source_inputs import resolve_source_inputs
 
@@ -1042,6 +1043,8 @@ def fetch(config, asset_id, cache, password=None, registry=None):
     asset_id = identifier(asset_id)
     asset = config.get("assets", {}).get(asset_id)
     registered = asset is None
+    target = None
+    root = None
     if registered:
         registry_url = config.get("asset_registry_url")
         if registry_url:
@@ -1053,39 +1056,41 @@ def fetch(config, asset_id, cache, password=None, registry=None):
         if record["verification_status"] != "verified":
             raise ValueError(f"Asset has not been verified: {asset_id}")
         canonical = absolute_path(record["canonical_path"])
-        root = absolute_path(config["storage"]["root"])
-        if canonical == root or root not in canonical.parents:
-            raise ValueError(f"Registered asset is outside the storage root: {asset_id}")
+        target, relative = target_for_path(storage_targets(config), canonical)
+        root = absolute_path(target["root"])
         asset = {"path": str(canonical), "sha256": record["sha256"]}
     checksum = asset["sha256"]
     if not SHA256.fullmatch(checksum):
         raise ValueError(f"Invalid SHA-256 for {asset_id}")
     remote_path = absolute_path(asset["path"])
-    target = cache.resolve() / checksum / remote_path.name
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.exists() and digest(target) == checksum:
-        return {"asset_id": asset_id, "path": str(target), "cached": True}
+    target = target or storage_targets(config)[0]
+    root = root or absolute_path(target["root"])
+    target_password = password_for_node(config, target.get("node_id"), password) if target.get("node_id") else password
+    cache_path = cache.resolve() / checksum / remote_path.name
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    if cache_path.exists() and digest(cache_path) == checksum:
+        return {"asset_id": asset_id, "path": str(cache_path), "cached": True}
 
     if registered:
         info = call_endpoint(
-            config["storage"].get("ssh_host"), "inspect_job_output", password=password,
+            target.get("ssh_host"), "inspect_job_output", password=target_password,
             working_directory=str(root), relative_path=remote_path.relative_to(root).as_posix(),
         )
         if info["sha256"] != checksum:
             raise ValueError(f"Stored asset checksum does not match: {asset_id}")
         remote_path = Path(info["path"])
 
-    fd, filename = tempfile.mkstemp(dir=target.parent, prefix=".download-")
+    fd, filename = tempfile.mkstemp(dir=cache_path.parent, prefix=".download-")
     os.close(fd)
     temporary = Path(filename)
     try:
-        transfer(remote_path, temporary, host=config["storage"].get("ssh_host"), password=password)
+        transfer(remote_path, temporary, host=target.get("ssh_host"), password=target_password)
         if digest(temporary) != checksum:
             raise ValueError(f"Downloaded asset checksum does not match: {asset_id}")
-        temporary.replace(target)
+        temporary.replace(cache_path)
     finally:
         temporary.unlink(missing_ok=True)
-    return {"asset_id": asset_id, "path": str(target), "cached": False}
+    return {"asset_id": asset_id, "path": str(cache_path), "cached": False}
 
 
 def make_manifest(run_id, source, spec):
@@ -1123,29 +1128,91 @@ def run_lock(cache, run_id):
         lock.rmdir()
 
 
+def _archive_password(config, target, password):
+    node_id = target.get("node_id")
+    return password_for_node(config, node_id, password) if node_id else password
+
+
+def _archive_capacity(config, target, password):
+    report = call_endpoint(
+        target.get("ssh_host"), "archive_capacity",
+        password=_archive_password(config, target, password), root=target["root"],
+    )
+    if report.get("error") or not isinstance(report.get("available_bytes"), int):
+        raise RuntimeError("Could not measure archive capacity at " + target["root"])
+    return report["available_bytes"]
+
+
 def publish(config, run_id, source, spec, lock_dir, password=None):
     run_id = identifier(run_id)
     source = source.resolve(strict=True)
-    archive = config["storage"]
-    root = str(absolute_path(archive["root"]))
-    host = archive.get("ssh_host")
+    targets = storage_targets(config)
+    if not targets:
+        raise ValueError("No archive storage root is configured")
     manifest = make_manifest(run_id, source, spec)
-    stage_key = hashlib.sha256(json.dumps([root, run_id]).encode()).hexdigest()
-    params = {"root": root, "run_id": run_id, "manifest": manifest, "stage_key": stage_key}
+    required_bytes = sum(item["bytes"] for item in manifest["files"])
     with run_lock(lock_dir, run_id):
-        existing = call_endpoint(host, "status", password=password, **params)
+        selected = None
+        existing = False
+        stage_key_by_root = {
+            target["root"]: hashlib.sha256(json.dumps([target["root"], run_id]).encode()).hexdigest()
+            for target in targets
+        }
+        params_by_root = {
+            target["root"]: {
+                "root": target["root"], "run_id": run_id, "manifest": manifest,
+                "stage_key": stage_key_by_root[target["root"]],
+            }
+            for target in targets
+        }
+        for target in targets:
+            target_password = _archive_password(config, target, password)
+            params = params_by_root[target["root"]]
+            if call_endpoint(target.get("ssh_host"), "status", password=target_password, **params):
+                selected, existing = target, True
+                break
+        if selected is None:
+            for target in targets:
+                target_password = _archive_password(config, target, password)
+                staged = call_endpoint(
+                    target.get("ssh_host"), "archive_staging_status", password=target_password,
+                    **params_by_root[target["root"]],
+                )
+                if staged.get("exists"):
+                    available = _archive_capacity(config, target, password)
+                    if available - staged["remaining_bytes"] >= target["minimum_free_bytes"]:
+                        selected = target
+                        break
+        if selected is None:
+            free_by_root = {}
+            capacity_errors = []
+            for target in targets:
+                try:
+                    free_by_root[target["root"]] = _archive_capacity(config, target, password)
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    capacity_errors.append("{}: {}".format(target["root"], exc))
+            try:
+                selected = choose_target(targets, required_bytes, free_by_root)
+            except ValueError as exc:
+                if capacity_errors:
+                    raise ValueError(str(exc) + "; capacity checks failed: " + "; ".join(capacity_errors)) from None
+                raise
+        target_password = _archive_password(config, selected, password)
+        params = params_by_root[selected["root"]]
+        root = selected["root"]
+        host = selected.get("ssh_host")
         if existing:
             destination = str(Path(root) / "runs" / run_id)
         else:
-            stage = Path(call_endpoint(host, "prepare", password=password, **params))
+            stage = Path(call_endpoint(host, "prepare", password=target_password, **params))
 
             def upload(entry):
                 relative = entry["path"]
-                transfer(source / relative, stage / relative, host=host, upload=True, resume=True, password=password)
+                transfer(source / relative, stage / relative, host=host, upload=True, resume=True, password=target_password)
 
             with ThreadPoolExecutor(max_workers=4) as pool:
                 list(pool.map(upload, manifest["files"]))
-            destination = call_endpoint(host, "commit", password=password, **params)
+            destination = call_endpoint(host, "commit", password=target_password, **params)
     database = config.get("task_database", str(Path.home() / ".local" / "share" / "multiserver" / "jobs.sqlite3"))
     registry = AssetRegistry(database)
     metadata = spec.get("metadata", {})
@@ -1159,21 +1226,17 @@ def publish(config, run_id, source, spec, lock_dir, password=None):
         backup = config.get("backup")
         backup_types = set((backup or {}).get("asset_types", ["checkpoint"]))
         should_backup = bool(backup) and (
-            asset_type in backup_types or retention_class in (backup or {}).get(
-                "retention_classes", ["critical", "publication"]
-            )
+            asset_type in backup_types or retention_class in (backup or {}).get("retention_classes", ["critical", "publication"])
         )
+        canonical_path = str(Path(root) / "runs" / run_id / entry["path"])
         if should_backup:
             try:
-                backup_result = backup_asset(config, entry, run_id, password=password)
+                backup_result = backup_asset(config, entry, run_id, source_target=selected, password=password)
                 backup_status = "verified"
                 backup_results.append(backup_result)
             except Exception as exc:
                 backup_status = "failed"
-                backup_results.append({
-                    "path": str(Path(root) / "runs" / run_id / entry["path"]),
-                    "status": "failed", "error": str(exc),
-                })
+                backup_results.append({"path": canonical_path, "status": "failed", "error": str(exc)})
         asset = registry.register({
             "asset_type": asset_type,
             "project_id": metadata.get("project_id"),
@@ -1183,7 +1246,7 @@ def publish(config, run_id, source, spec, lock_dir, password=None):
             "sha256": entry["sha256"],
             "size_bytes": entry["bytes"],
             "original_path": str(source / entry["path"]),
-            "canonical_path": str(Path(root) / "runs" / run_id / entry["path"]),
+            "canonical_path": canonical_path,
             "dependencies": metadata.get("input_assets", []),
             "retention_class": retention_class,
             "backup_status": backup_status,
@@ -1194,11 +1257,11 @@ def publish(config, run_id, source, spec, lock_dir, password=None):
         registered.append(asset)
     return {
         "run_id": run_id, "path": destination, "existing": existing,
-        "assets": registered, "backups": backup_results,
+        "archive_root": root, "assets": registered, "backups": backup_results,
     }
 
 
-def backup_asset(config, entry, run_id, password=None):
+def backup_asset(config, entry, run_id, source_target=None, password=None):
     backup = config["backup"]
     backup_host = backup.get("ssh_host")
     backup_root = str(absolute_path(backup["root"]))
@@ -1226,14 +1289,16 @@ def backup_asset(config, entry, run_id, password=None):
             raise ValueError("Independent backup path already contains different content")
         return {"path": paths["path"], "status": "verified", "already_present": True}
 
-    primary_source = Path(config["storage"]["root"]) / "runs" / run_id / entry["path"]
-    primary_host = config["storage"].get("ssh_host")
+    source_target = source_target or storage_targets(config)[0]
+    primary_source = Path(source_target["root"]) / "runs" / run_id / entry["path"]
+    primary_host = source_target.get("ssh_host")
+    primary_password = _archive_password(config, source_target, password)
     if primary_host:
         with tempfile.TemporaryDirectory(
             prefix="multiserver-backup-stage-", dir=artifact_staging_root(config),
         ) as directory:
             staged = Path(directory) / Path(entry["path"]).name
-            transfer(primary_source, staged, host=primary_host, password=password)
+            transfer(primary_source, staged, host=primary_host, password=primary_password)
             if staged.stat().st_size != entry["bytes"] or digest(staged) != entry["sha256"]:
                 raise ValueError("Primary artifact checksum failed before independent backup")
             transfer(
@@ -1561,11 +1626,21 @@ def main():
             lock_dir = Path.home() / ".cache" / "multiserver" / "locks"
             result = publish(config, args.run_id, args.source, json.loads(args.spec.read_text()), lock_dir, password=password)
         elif args.command == "verify" or (args.command == "archive" and args.archive_command == "verify"):
-            archive = config["storage"]
-            result = call_endpoint(
-                archive.get("ssh_host"), "verify", password=password,
-                root=str(absolute_path(archive["root"])), run_id=identifier(args.run_id),
-            )
+            run_id = identifier(args.run_id)
+            result = None
+            failures = []
+            for archive in storage_targets(config):
+                try:
+                    result = call_endpoint(
+                        archive.get("ssh_host"), "verify",
+                        password=_archive_password(config, archive, password),
+                        root=str(absolute_path(archive["root"])), run_id=run_id,
+                    )
+                    break
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    failures.append(str(exc))
+            if result is None:
+                raise ValueError("Could not verify run in configured archive roots: " + "; ".join(failures))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if args.command == "cluster" and args.cluster_command == "status" and any(
             node.get("status") != "online" for node in result.values()

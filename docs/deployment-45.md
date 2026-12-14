@@ -12,6 +12,10 @@ At 17:50 CST, four jobs were queued and two were running. Their source-input cle
 
 The scheduler and API restart preserved queued records. No Worker was running at the pre-restart database check. After recovery the scheduler started queued work; it was not restarted during the later OpenAPI update. A read-only live path-resolution probe through node 45 found the archived README at node 37 and created no queue record. No production task was submitted to test automatic path discovery together with staging, so verification combines that live lookup with the 78 passing targeted local tests, live OpenAPI and Dashboard checks, and the earlier isolated live source-staging smoke from node 37 to bed0.
 
+## Archive capacity failover implementation in progress — December 14, 2026
+
+The local branch adds ordered archive roots, per-root live free-space checks, a configurable post-write reserve, idempotent resume across configured roots, and path-based routing for existing assets, metric JSON, archive verification and staging previews. The primary target can retain 300 GiB and new runs can fall back to node 37. The archive root `/home/Liq/Code/ResearchHub-archive/MultiServer/artifacts` was created on node 37. At the latest read-only check, node 45 had about 172 GB free on `/home`, node 37 had about 982 GB free, and the queue had seven queued jobs, no running jobs, no pending archive follow-ups, and one pending cleanup follow-up. The source code and live cluster configuration have not been deployed or changed. The API and scheduler remain running while queued work is present. The focused local suite passed 63 tests. A production path-only submit and archive failover check is still outstanding.
+
 ## Earlier deployment record — 115ac40
 
 ## Historical source-parity checks before the 9f3fa21 rollout

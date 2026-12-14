@@ -47,24 +47,23 @@ def compare_experiments(experiment_ids, config, queue, assets, password=None):
 
 def _read_metrics(experiment_id, records, config, password=None):
     metrics, curves, failures = {}, {}, []
-    storage = config.get("storage", {})
-    root_value = storage.get("root")
-    host = storage.get("ssh_host")
+    from .archive_storage import storage_targets, target_for_path
+    targets = storage_targets(config)
     for asset in records:
         name = Path(asset["canonical_path"]).name.lower()
         if Path(name).suffix != ".json" or not any(hint in name for hint in METRIC_FILENAME_HINTS):
             continue
-        if not root_value:
+        if not targets:
             failures.append({"asset_id": asset["asset_id"], "error": "Storage root is not configured"})
             continue
         try:
-            from .cli import call_endpoint
+            from .cli import call_endpoint, _archive_password
             path = Path(asset["canonical_path"])
-            relative = path.relative_to(Path(root_value)).as_posix()
+            target, relative = target_for_path(targets, path)
             content = call_endpoint(
-                host, "read_json_asset", root=str(Path(root_value)),
-                relative_path=relative, max_bytes=2 * 1024 * 1024,
-                password=password,
+                target.get("ssh_host"), "read_json_asset", root=target["root"],
+                relative_path=relative.as_posix(), max_bytes=2 * 1024 * 1024,
+                password=_archive_password(config, target, password),
             )
             if not isinstance(content, dict):
                 continue

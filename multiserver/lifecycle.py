@@ -282,36 +282,50 @@ class CleanupManager:
         return plan
 
     def _archive_staging_preview(self, cutoff):
-        storage = (self.snapshot_config or {}).get("storage", {})
-        root = storage.get("root") if isinstance(storage, dict) else None
-        if not root:
+        from .archive_storage import storage_targets
+        storage_config = self.snapshot_config or {}
+        try:
+            targets = storage_targets(storage_config)
+        except (TypeError, ValueError) as exc:
+            return [], [{"path": "archive", "reason": str(exc)}]
+        if not targets:
             return [], []
-        root_path = Path(root).expanduser()
-        if not root_path.is_absolute():
-            return [], [{"path": str(root_path), "reason": "archive root is not absolute"}]
         with JobQueue(self.database)._connect() as connection:
             rows = connection.execute(
                 "SELECT job_id,artifact_run_id FROM jobs WHERE state='succeeded' "
                 "AND artifact_archive_status IN ('pending','uploading')"
             ).fetchall()
         active_run_ids = [row["artifact_run_id"] or ("job-" + row["job_id"]) for row in rows]
-        try:
-            from .cli import call_endpoint
-            report = call_endpoint(
-                storage.get("ssh_host"), "preview_archive_staging",
-                password=self.password, root=str(root_path), cutoff=cutoff,
-                active_run_ids=active_run_ids,
-            )
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            return [], [{"path": str(root_path), "reason": str(exc)}]
-        if not isinstance(report, dict):
-            return [], [{"path": str(root_path), "reason": "invalid archive staging preview response"}]
-        if report.get("status") == "missing":
-            return [], []
-        if report.get("status") != "scanned" or not isinstance(report.get("entries"), list):
-            return [], [{"path": str(root_path), "reason": "invalid archive staging preview"}]
-        entries = [item for item in report["entries"] if isinstance(item, dict)]
-        skipped = [dict(item) for item in report.get("skipped", []) if isinstance(item, dict)]
+        from .cli import call_endpoint
+        entries, skipped = [], []
+        for target in targets:
+            root_path = Path(target["root"]).expanduser()
+            if not root_path.is_absolute():
+                skipped.append({"path": str(root_path), "reason": "archive root is not absolute"})
+                continue
+            node_id = target.get("node_id")
+            target_password = self._node_password(node_id) if node_id else self.password
+            try:
+                report = call_endpoint(
+                    target.get("ssh_host"), "preview_archive_staging",
+                    password=target_password, root=str(root_path), cutoff=cutoff,
+                    active_run_ids=active_run_ids,
+                )
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                skipped.append({"path": str(root_path), "reason": str(exc)})
+                continue
+            if not isinstance(report, dict):
+                skipped.append({"path": str(root_path), "reason": "invalid archive staging preview response"})
+                continue
+            if report.get("status") == "missing":
+                continue
+            if report.get("status") != "scanned" or not isinstance(report.get("entries"), list):
+                skipped.append({"path": str(root_path), "reason": "invalid archive staging preview"})
+                continue
+            for item in report["entries"]:
+                if isinstance(item, dict):
+                    entries.append(dict(item, archive_root=str(root_path), archive_node_id=node_id))
+            skipped.extend(dict(item, archive_root=str(root_path)) for item in report.get("skipped", []) if isinstance(item, dict))
         return entries, skipped
 
     def _weft_cleanup_manifests(self, cutoff):
