@@ -846,6 +846,8 @@ def capture_job_cleanup_manifest(data):
     if not roots:
         raise ValueError("At least one managed temporary root is required")
     paths = []
+    handle_candidates = []
+    candidate_identities = {}
     for relative_text in data.get("relative_paths", []):
         relative = Path(relative_text)
         if not relative_text or relative.is_absolute() or ".." in relative.parts or relative.as_posix() != relative_text:
@@ -861,17 +863,21 @@ def capture_job_cleanup_manifest(data):
             info = target.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
                 raise ValueError("Cleanup target is not an exclusively owned regular file: " + str(target))
-            _ensure_cache_file_closed(target)
-            current = target.lstat()
             identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-            if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != identity:
-                raise ValueError("Cleanup target changed during inspection: " + str(target))
+            handle_candidates.append(target)
+            candidate_identities[target] = identity
             item.update({"device": info.st_dev, "inode": info.st_ino,
                          "size_bytes": info.st_size, "mtime_ns": info.st_mtime_ns,
                          "status": "ready"})
         else:
             item["status"] = "ready"
         paths.append(item)
+    _ensure_cache_files_closed(handle_candidates)
+    for target, identity in candidate_identities.items():
+        current = target.lstat()
+        current_identity = (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
+        if current_identity != identity:
+            raise ValueError("Cleanup target changed during inspection: " + str(target))
     return {"manifest": paths}
 
 
@@ -880,14 +886,15 @@ def cleanup_job_files(data):
     if not roots:
         raise ValueError("At least one managed temporary root is required")
     results = []
+    candidates = []
     for item in data.get("manifest", []):
         path = Path(item["path"]).expanduser()
         result = {"path": str(path), "deleted": False}
+        if not path.exists() and not path.is_symlink():
+            result.update({"deleted": True, "already_absent": True})
+            results.append(result)
+            continue
         try:
-            if not path.exists() and not path.is_symlink():
-                result.update({"deleted": True, "already_absent": True})
-                results.append(result)
-                continue
             if item.get("status") != "ready":
                 raise ValueError(item.get("error", "file was not eligible at job completion"))
             resolved = path.resolve(strict=True)
@@ -902,15 +909,29 @@ def cleanup_job_files(data):
                 raise ValueError("cleanup target identity or ownership changed")
             if item.get("expected_sha256") and digest(path) != item["expected_sha256"]:
                 raise ValueError("cleanup target content differs from its archived copy")
-            _ensure_cache_file_closed(path)
+            candidates.append((path, item, result, expected))
+        except (OSError, ValueError, KeyError) as error:
+            result["error"] = str(error)
+        results.append(result)
+
+    if candidates:
+        try:
+            _ensure_cache_files_closed([candidate[0] for candidate in candidates])
+        except (OSError, ValueError) as error:
+            for _, _, result, _ in candidates:
+                result["error"] = str(error)
+            return {"results": results, "deleted_count": sum(item["deleted"] for item in results)}
+
+    for path, item, result, expected in candidates:
+        try:
             current = path.lstat()
-            if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != expected:
+            identity = (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
+            if identity != expected:
                 raise ValueError("cleanup target changed before removal")
             os.unlink(path)
             result.update({"deleted": True, "sha256": item.get("expected_sha256"), "size_bytes": item["size_bytes"]})
         except (OSError, ValueError, KeyError) as error:
             result["error"] = str(error)
-        results.append(result)
     return {"results": results, "deleted_count": sum(item["deleted"] for item in results)}
 
 
@@ -1737,35 +1758,36 @@ def cleanup_asset_cache(root, candidates, retention_before):
 
 
 def _ensure_cache_file_closed(path):
-    lsof = shutil.which("lsof")
+    _ensure_cache_files_closed([path])
+
+
+def _ensure_cache_files_closed(paths):
+    paths = [str(path) for path in paths]
+    if not paths:
+        return
     fuser = shutil.which("fuser")
-    if fuser:
+    lsof = shutil.which("lsof")
+    checker = fuser or lsof
+    if not checker:
+        raise ValueError("lsof or fuser is required to verify active file handles")
+    batch_size = 64
+    for start in range(0, len(paths), batch_size):
+        batch = paths[start:start + batch_size]
+        if fuser:
+            command = [fuser, "-s", *batch]
+        else:
+            command = [lsof, "-t", "--", *batch]
         try:
             result = subprocess.run(
-                [fuser, "-s", str(path)], stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, timeout=5,
+                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                universal_newlines=True, timeout=10,
             )
         except subprocess.TimeoutExpired:
-            raise ValueError("timed out while verifying active cache file handles") from None
-        if result.returncode == 0:
-            raise ValueError("cache file is open by a process")
-        if result.returncode != 1:
-            raise ValueError("could not verify active cache file handles")
-        return
-    if lsof:
-        try:
-            result = subprocess.run(
-                [lsof, "-t", "--", str(path)], stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, universal_newlines=True, timeout=5,
-            )
-        except subprocess.TimeoutExpired:
-            raise ValueError("timed out while verifying active cache file handles") from None
-        if result.returncode == 0 and result.stdout.strip():
-            raise ValueError("cache file is open by a process")
+            raise ValueError("timed out while verifying active file handles") from None
+        if result.returncode == 0 and (fuser or result.stdout.strip()):
+            raise ValueError("one or more files are open by a process")
         if result.returncode not in (0, 1):
-            raise ValueError("could not verify active cache file handles")
-        return
-    raise ValueError("lsof or fuser is required to verify active cache file handles")
+            raise ValueError("could not verify active file handles")
 
 def dispatch(operation, data):
     if operation == "inventory":
