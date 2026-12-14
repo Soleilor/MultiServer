@@ -924,6 +924,18 @@ class CleanupManager:
     def _check_open(path):
         lsof = shutil.which("lsof")
         fuser = shutil.which("fuser")
+        if fuser:
+            try:
+                result = subprocess.run(
+                    [fuser, "-s", str(path)], capture_output=True, timeout=5,
+                )
+            except subprocess.TimeoutExpired:
+                raise ValueError("timed out while verifying active file handles") from None
+            if result.returncode == 0:
+                raise ValueError("file is open by a process")
+            if result.returncode != 1:
+                raise ValueError("could not verify active file handles")
+            return
         if lsof:
             try:
                 result = subprocess.run(
@@ -935,18 +947,6 @@ class CleanupManager:
             if result.returncode == 0 and result.stdout.strip():
                 raise ValueError("file is open by a process")
             if result.returncode not in (0, 1):
-                raise ValueError("could not verify active file handles")
-            return
-        if fuser:
-            try:
-                result = subprocess.run(
-                    [fuser, "-s", str(path)], capture_output=True, timeout=5,
-                )
-            except subprocess.TimeoutExpired:
-                raise ValueError("timed out while verifying active file handles") from None
-            if result.returncode == 0:
-                raise ValueError("file is open by a process")
-            if result.returncode != 1:
                 raise ValueError("could not verify active file handles")
             return
         raise ValueError("lsof or fuser is required to verify active file handles")
