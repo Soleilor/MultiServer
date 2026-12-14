@@ -388,9 +388,7 @@ def configured_index_roots(config):
     roots = {}
     nodes = config.get("nodes", {})
     for node_id, node in nodes.items():
-        configured = list(node.get("asset_source_roots", []))
-        configured.extend(node.get("file_index_roots", []))
-        for root in configured:
+        for root in node.get("file_index_roots", []):
             normalized = _root(root)
             roots[(node_id, normalized)] = {
                 "node_id": node_id,
@@ -399,46 +397,31 @@ def configured_index_roots(config):
                 "source": "node",
             }
 
-    for target in storage_targets(config):
+    def configured_node_id(target):
         node_id = target.get("node_id")
-        if node_id is None and target.get("ssh_host"):
-            node_id = next((
-                candidate_id for candidate_id, node in nodes.items()
-                if node.get("ssh_host") == target["ssh_host"]
-            ), None)
-        if node_id is None:
-            node_id = config.get("control_node_id")
-        if node_id is None:
-            continue
+        if node_id is not None:
+            return node_id
         host = target.get("ssh_host")
-        if host is None and node_id in nodes:
-            host = nodes[node_id].get("ssh_host") or nodes[node_id].get("weft_host")
-        roots[(node_id, _root(target["root"]))] = {
-            "node_id": node_id,
-            "root_path": _root(target["root"]),
-            "ssh_host": host,
-            "source": "archive",
-        }
+        if host:
+            return next((
+                candidate_id for candidate_id, node in nodes.items()
+                if host in (node.get("ssh_host"), node.get("weft_host"))
+            ), None)
+        return config.get("control_node_id")
+
+    for target in storage_targets(config):
+        node_id = configured_node_id(target)
+        root = _root(target["root"])
+        if (node_id, root) in roots:
+            roots[(node_id, root)]["source"] = "archive"
 
     backup = config.get("backup")
     if isinstance(backup, dict) and backup.get("root"):
-        node_id = backup.get("node_id")
-        host = backup.get("ssh_host")
-        if node_id is None and host:
-            node_id = next((
-                candidate_id for candidate_id, node in nodes.items()
-                if node.get("ssh_host") == host
-            ), None)
-        if node_id is None:
-            node_id = config.get("control_node_id")
-        if node_id is not None:
-            if host is None and node_id in nodes:
-                host = nodes[node_id].get("ssh_host") or nodes[node_id].get("weft_host")
-            root = _root(backup["root"])
-            roots[(node_id, root)] = {
-                "node_id": node_id, "root_path": root,
-                "ssh_host": host, "source": "backup",
-            }
+        node_id = configured_node_id(backup)
+        root = _root(backup["root"])
+        if (node_id, root) in roots:
+            roots[(node_id, root)]["source"] = "backup"
+
     return [roots[key] for key in sorted(roots)]
 
 
