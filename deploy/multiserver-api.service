@@ -6,8 +6,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 EnvironmentFile=%h/.config/multiserver/credentials.env
+EnvironmentFile=%h/.config/multiserver/runtime.env
 Environment=MULTISERVER_CONFIG=%h/.config/multiserver/cluster.json
-Environment=MULTISERVER_API_HOST=10.10.0.45
 Environment=MULTISERVER_API_PORT=8766
 Environment=MULTISERVER_SSHPASS_BIN=%h/.local/opt/sshpass-1.06/root/usr/bin/sshpass
 ExecStart=%h/.local/share/multiserver/venv/bin/multiserver-api

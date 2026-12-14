@@ -171,7 +171,7 @@ The source node must list the path's parent tree in `asset_source_roots`. This c
 
 API 使用 `POST /api/jobs/sweep` 提交相同结构，使用 `GET /api/sweeps/{sweep_id}` 查询整组任务状态，并在至少两个成员成功后返回它们的配置与归档指标对比。CLI 可用 `sweeps status SWEEP_ID` 查看同一汇总。MCP 提供 `submit_parameter_sweep` 和只读的 `get_sweep_status` 工具。命令数组会直接作为进程参数执行，模板值不会经 shell 求值。
 
-持续自动调度可在持有集群 SSH 凭据的控制主机运行 `multiserver --config "$CFG" scheduler run`。若主机管理员已启用 systemd user lingering，可安装 `deploy/multiserver-api.service` 与 `deploy/multiserver-scheduler.service`。没有 lingering 或 root 权限时，可用 `deploy/multiserver-start-tmux.sh`、`multiserver-run-api.sh` 和 `multiserver-run-scheduler.sh`，并在该用户的 `crontab` 添加 `@reboot $HOME/.local/share/multiserver/source/deploy/multiserver-start-tmux.sh`。脚本从 mode 0600 的 `~/.config/multiserver/credentials.env` 读取凭据，不将密码放进命令行。部署后确认控制主机能通过 SSH 登录 Worker 和存储端，否则相应任务无法调度或归档。
+持续自动调度可在持有集群 SSH 凭据的控制主机运行 `multiserver --config "$CFG" scheduler run`。若主机管理员已启用 systemd user lingering，可安装 `deploy/multiserver-api.service` 与 `deploy/multiserver-scheduler.service`。没有 lingering 或 root 权限时，可用 `deploy/multiserver-start-tmux.sh`、`multiserver-run-api.sh` 和 `multiserver-run-scheduler.sh`，并在该用户的 `crontab` 添加 `@reboot $HOME/.local/share/multiserver/source/deploy/multiserver-start-tmux.sh`。脚本从 mode 0600 的 `~/.config/multiserver/credentials.env` 读取凭据，并从 `~/.config/multiserver/runtime.env` 读取 `MULTISERVER_API_HOST` 和可选端口，不将控制主机地址写死在部署模板中。可参考 `deploy/multiserver-runtime.env.example`。部署后确认控制主机能通过 SSH 登录 Worker 和存储端，否则相应任务无法调度或归档。
 
 若配置 `outputs`，任务成功后 `jobs status`、`jobs list`、API 或 MCP 查询会按该相对路径清单从 Worker 拉回产物。SSH Worker 的目录产物会递归展开为普通文件，每个文件单独核对大小和 SHA-256，再发布到配置的中心存储并登记来源。符号链接和特殊文件会使该目录归档失败。Weft 任务通过其逐文件产物接口归档。归档失败会保留 `artifact_archive_status=failed` 和错误信息，后续状态查询会重试。没有 `outputs` 的任务不会自动归档文件。
 

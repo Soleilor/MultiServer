@@ -24,6 +24,17 @@ class DeploymentTemplateTests(unittest.TestCase):
         self.assertIn("%h/.local/share/multiserver/venv/bin/multiserver", content)
         self.assertNotIn("/.venv/", content)
 
+    def test_api_bind_address_comes_from_private_runtime_environment(self):
+        root = Path(__file__).parents[1]
+        runner = (root / "deploy" / "multiserver-run-api.sh").read_text()
+        unit = (root / "deploy" / "multiserver-api.service").read_text()
+        example = (root / "deploy" / "multiserver-runtime.env.example").read_text()
+        self.assertIn('source "${HOME}/.config/multiserver/runtime.env"', runner)
+        self.assertIn('${MULTISERVER_API_HOST:', runner)
+        self.assertIn('EnvironmentFile=%h/.config/multiserver/runtime.env', unit)
+        self.assertIn('MULTISERVER_API_HOST=', example)
+        self.assertNotIn('10.10.0.45', runner + unit)
+
 
 if __name__ == "__main__":
     unittest.main()
