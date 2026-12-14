@@ -17,6 +17,13 @@ class SourceInputValidationTests(unittest.TestCase):
         ]}
         self.assertEqual(validate_source_inputs(spec, self.config), spec)
 
+    def test_accepts_declared_paths_when_weft_is_the_execution_backend(self):
+        config = dict(self.config, scheduler={"backend": "weft"})
+        spec = {"source_inputs": [
+            {"name": "checkpoint", "node_id": "37", "path": "/home/Liq/Code/ResearchHub-archive/model.pt"},
+        ]}
+        self.assertEqual(validate_source_inputs(spec, config), spec)
+
     def test_rejects_unknown_node_and_unregistered_path(self):
         for source in (
             {"name": "input", "node_id": "99", "path": "/data/model.pt"},

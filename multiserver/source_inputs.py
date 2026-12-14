@@ -10,8 +10,6 @@ INPUT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 def validate_source_inputs(spec, config):
     """Validate exact input locations against per-node configured source roots."""
     sources = spec.get("source_inputs", [])
-    if sources and config.get("scheduler", {}).get("backend", "ssh") == "weft":
-        raise ValueError("source_inputs currently require the SSH execution backend")
     if not isinstance(sources, list):
         raise ValueError("source_inputs must be a list of server path declarations")
     names = set()

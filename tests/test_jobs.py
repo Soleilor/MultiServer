@@ -151,6 +151,115 @@ class JobQueueTests(unittest.TestCase):
         self.assertEqual(result["spec"]["command"], ["python", "train.py"])
         self.assertEqual(result["environment_command"], ["conda", "run", "-n", "frb-py310"])
 
+    def test_run_next_stages_source_inputs_for_weft_workers(self):
+        job = self.queue.submit({
+            "name": "weft-source-input", "command": ["python", "train.py"],
+            "working_directory": "/tmp", "source_inputs": [
+                {"name": "events", "node_id": "source", "path": "/data/events.h5"},
+            ],
+        })
+        cluster = {"node-a": {
+            "status": "online", "cpu_count": 8,
+            "memory": {"MemAvailable": 8 * 1024 ** 3},
+            "disks": [{"available_bytes": 20 * 1024 ** 3}],
+            "gpus": [], "gpu_processes": [],
+        }}
+        config = {
+            "scheduler": {"backend": "weft"},
+            "nodes": {
+                "node-a": {"ssh_host": "worker-a", "weft_host": "worker-a", "audit_paths": ["/tmp"]},
+                "source": {"ssh_host": "source-host", "asset_source_roots": ["/data"]},
+            },
+        }
+        with patch("multiserver.cli.cluster_status", return_value=cluster):
+            with patch("multiserver.cli.prepare_worker_source_inputs", return_value=(
+                {"events": "/cache/job/events.h5"}, [{"name": "events"}],
+            )) as prepare:
+                with patch("multiserver.cli.WeftBackend") as backend:
+                    backend.return_value.submit.return_value = {"job_id": "wj89"}
+                    result = run_next_job(config, self.queue)
+        self.assertEqual(result["job_id"], job["job_id"])
+        prepare.assert_called_once()
+        submitted_spec = backend.return_value.submit.call_args.args[0]
+        self.assertEqual(json.loads(submitted_spec["env"]["MULTISERVER_INPUTS_JSON"]), {
+            "events": "/cache/job/events.h5",
+        })
+        self.assertEqual(result["source_input_manifest"], [{"name": "events"}])
+        self.assertEqual(result["source_input_cleanup_status"], "pending")
+
+    def test_run_next_cleans_staged_weft_inputs_when_submission_fails(self):
+        job = self.queue.submit({
+            "name": "weft-source-input-submit-failure", "command": ["python", "train.py"],
+            "working_directory": "/tmp", "source_inputs": [
+                {"name": "events", "node_id": "source", "path": "/data/events.h5"},
+            ],
+        })
+        cluster = {"node-a": {
+            "status": "online", "cpu_count": 8,
+            "memory": {"MemAvailable": 8 * 1024 ** 3},
+            "disks": [{"available_bytes": 20 * 1024 ** 3}],
+            "gpus": [], "gpu_processes": [],
+        }}
+        config = {
+            "scheduler": {"backend": "weft"},
+            "nodes": {
+                "node-a": {"ssh_host": "worker-a", "weft_host": "worker-a", "audit_paths": ["/tmp"]},
+                "source": {"ssh_host": "source-host", "asset_source_roots": ["/data"]},
+            },
+        }
+        with patch("multiserver.cli.cluster_status", return_value=cluster):
+            with patch("multiserver.cli.prepare_worker_source_inputs", return_value=(
+                {"events": "/cache/job/events.h5"}, [{"name": "events"}],
+            )):
+                with patch("multiserver.cli.cleanup_worker_source_inputs", return_value={
+                    "status": "cleaned", "deleted": True,
+                }) as cleanup:
+                    with patch("multiserver.cli.WeftBackend") as backend:
+                        backend.return_value.submit.side_effect = RuntimeError("weft rejected")
+                        with self.assertRaisesRegex(RuntimeError, "weft rejected"):
+                            run_next_job(config, self.queue)
+        cleanup.assert_called_once()
+        failed = self.queue.get(job["job_id"])
+        self.assertEqual(failed["state"], "failed")
+        self.assertEqual(failed["source_input_cleanup_status"], "cleaned")
+
+    def test_retains_staged_inputs_if_accepted_weft_job_cannot_be_recorded(self):
+        job = self.queue.submit({
+            "name": "weft-source-input-start-failure", "command": ["python", "train.py"],
+            "working_directory": "/tmp", "source_inputs": [
+                {"name": "events", "node_id": "source", "path": "/data/events.h5"},
+            ],
+        })
+        cluster = {"node-a": {
+            "status": "online", "cpu_count": 8,
+            "memory": {"MemAvailable": 8 * 1024 ** 3},
+            "disks": [{"available_bytes": 20 * 1024 ** 3}],
+            "gpus": [], "gpu_processes": [],
+        }}
+        config = {
+            "scheduler": {"backend": "weft"},
+            "nodes": {
+                "node-a": {"ssh_host": "worker-a", "weft_host": "worker-a", "audit_paths": ["/tmp"]},
+                "source": {"ssh_host": "source-host", "asset_source_roots": ["/data"]},
+            },
+        }
+        with patch("multiserver.cli.cluster_status", return_value=cluster):
+            with patch("multiserver.cli.prepare_worker_source_inputs", return_value=(
+                {"events": "/cache/job/events.h5"}, [{"name": "events"}],
+            )):
+                with patch("multiserver.cli.cleanup_worker_source_inputs") as cleanup:
+                    with patch("multiserver.cli.WeftBackend") as backend:
+                        backend.return_value.submit.return_value = {"job_id": "wj90"}
+                        with patch.object(self.queue, "start", side_effect=RuntimeError("queue write failed")):
+                            with self.assertRaisesRegex(RuntimeError, "queue write failed"):
+                                run_next_job(config, self.queue)
+        cleanup.assert_not_called()
+        failed = self.queue.get(job["job_id"])
+        self.assertEqual(failed["state"], "failed")
+        self.assertEqual(failed["source_input_cleanup_status"], "not_requested")
+        self.assertIn("retain staged inputs", failed["source_input_cleanup_error"])
+        backend.return_value.cancel.assert_called_once_with("wj90")
+
     def test_run_next_prepends_the_reserved_environment_for_weft_workers(self):
         job = self.queue.submit({
             "name": "weft-environment", "command": ["python", "train.py"],

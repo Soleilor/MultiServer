@@ -53,6 +53,26 @@ class SourceInputStagingTests(unittest.TestCase):
             source_password=None, target_password=None, timeout=86400,
         )
 
+    def test_source_input_staging_supports_weft_workers_over_ssh(self):
+        config = dict(self.config, scheduler={"backend": "weft"})
+        job = {
+            "job_id": "job-weft", "assigned_node": "worker",
+            "spec": {"source_inputs": [{
+                "name": "events", "node_id": "source", "path": "/archive/data/events.h5",
+            }]},
+        }
+        metadata = [{"relative_path": "events.h5", "size_bytes": 6, "mtime_ns": 1_700_000_000_000_000_000}]
+        prepared = "/home/worker/.cache/multiserver/assets/source-inputs/job-weft/events"
+        with patch("multiserver.cli.call_endpoint", side_effect=[
+            {"kind": "file", "path": "/archive/data/events.h5", "files": metadata},
+            {"path": prepared},
+            {"kind": "file", "path": prepared + "/events.h5", "files": metadata},
+        ]), patch("multiserver.cli.stream_remote_input") as stream:
+            paths, manifest = prepare_worker_source_inputs(config, job, self.config["nodes"]["worker"])
+        self.assertEqual(paths, {"events": prepared + "/events.h5"})
+        self.assertEqual(manifest[0]["path"], "/archive/data/events.h5")
+        stream.assert_called_once()
+
     def test_terminal_job_reconciles_exact_job_cache_cleanup(self):
         job = self.queue.submit({
             "name": "cleanup-input", "source_inputs": [

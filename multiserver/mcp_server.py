@@ -67,7 +67,7 @@ _INPUT_REQUIREMENT_SCHEMA = {
 for _tool in TOOLS:
     if _tool["name"] in {"submit_experiment", "submit_parameter_sweep"}:
         _tool["inputSchema"]["properties"]["input_requirements"] = _INPUT_REQUIREMENT_SCHEMA
-        _tool["description"] += " Declare catalogued inputs with input_requirements. To use an exact file or directory on a configured server, supply source_inputs entries with name, node_id and absolute path. The path must be under that node's asset_source_roots. MultiServer streams it to the selected SSH worker, maps it in MULTISERVER_INPUTS_JSON, preserves the source and removes the job-specific staged copy after a terminal state."
+        _tool["description"] += " Declare catalogued inputs with input_requirements. To use an exact file or directory on a configured server, supply source_inputs entries with name, node_id and absolute path. The path must be under that node's asset_source_roots. MultiServer stages it on the selected worker over its configured SSH host, maps it in MULTISERVER_INPUTS_JSON, preserves the source and removes the job-specific staged copy after a terminal state."
 
 
 class RestGateway:

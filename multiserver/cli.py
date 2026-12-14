@@ -175,10 +175,8 @@ def prepare_worker_source_inputs(config, job, node, password=None):
     sources = job["spec"].get("source_inputs", [])
     if not sources:
         return {}, []
-    if config.get("scheduler", {}).get("backend", "ssh") == "weft":
-        raise RuntimeError("source_inputs currently require the SSH execution backend")
     cache_root = node.get("worker_asset_cache", "~/.cache/multiserver/assets")
-    target_host = node.get("ssh_host")
+    target_host = node.get("ssh_host") or node.get("weft_host")
     target_password = password_for_node(config, job["assigned_node"], password)
     paths = {}
     manifest = []
@@ -186,8 +184,9 @@ def prepare_worker_source_inputs(config, job, node, password=None):
         for source in sources:
             source_node = config["nodes"][source["node_id"]]
             source_password = password_for_node(config, source["node_id"], password)
+            source_host = source_node.get("ssh_host") or source_node.get("weft_host")
             inspection = call_endpoint(
-                source_node.get("ssh_host"), "inspect_source_input",
+                source_host, "inspect_source_input",
                 password=source_password, path=source["path"],
                 allowed_roots=source_node.get("asset_source_roots", []), timeout=3600,
             )
@@ -208,7 +207,7 @@ def prepare_worker_source_inputs(config, job, node, password=None):
                 root=cache_root, job_id=job["job_id"], name=source["name"], timeout=60,
             )
             stream_remote_input(
-                source_node.get("ssh_host"), source["path"], target_host,
+                source_host, source["path"], target_host,
                 cache["path"], source_password=source_password,
                 target_password=target_password,
                 timeout=config.get("source_input_transfer_timeout_seconds", 86400),
@@ -236,7 +235,7 @@ def cleanup_worker_source_inputs(config, job, node, password=None, raise_errors=
         return {"deleted": True, "status": "not_requested"}
     try:
         result = call_endpoint(
-            node.get("ssh_host"), "cleanup_source_cache",
+            node.get("ssh_host") or node.get("weft_host"), "cleanup_source_cache",
             password=password_for_node(config, job["assigned_node"], password),
             root=node.get("worker_asset_cache", "~/.cache/multiserver/assets"),
             job_id=job["job_id"], timeout=3600,
@@ -494,8 +493,6 @@ def run_next_job(config, queue, password=None):
         ))
         remote = None
         try:
-            if spec.get("source_inputs"):
-                raise RuntimeError("source_inputs require the SSH execution backend")
             host = node.get("weft_host") or node.get("ssh_host")
             if not host:
                 raise ValueError(f"No Weft host configured for node {job['assigned_node']}")
@@ -508,6 +505,13 @@ def run_next_job(config, queue, password=None):
                 )
             execution_spec = dict(spec)
             execution_spec["command"] = resolved_execution_command(job, spec)
+            source_paths, source_manifest = prepare_worker_source_inputs(
+                config, job, node, password=password,
+            )
+            if source_manifest:
+                queue.set_source_input_manifest(job["job_id"], source_manifest)
+                execution_spec["env"] = dict(spec.get("env", {}))
+                execution_spec["env"]["MULTISERVER_INPUTS_JSON"] = json.dumps(source_paths)
             remote = backend.submit(
                 execution_spec, host, job["job_id"],
                 gpu_indices=job.get("reserved_gpu_indices", []),
@@ -527,6 +531,21 @@ def run_next_job(config, queue, password=None):
                 except Exception:
                     pass
             queue.fail_launch(job["job_id"], str(exc))
+            if spec.get("source_inputs"):
+                if remote and remote.get("job_id"):
+                    queue.set_source_input_cleanup(
+                        job["job_id"], "not_requested",
+                        error="Weft accepted the job but queue start failed; retain staged inputs until remote task state is reconciled",
+                    )
+                else:
+                    receipt = cleanup_worker_source_inputs(
+                        config, job, node, password=password, raise_errors=False,
+                    )
+                    queue.set_source_input_cleanup(
+                        job["job_id"], "cleaned" if receipt.get("status") == "cleaned" else "failed",
+                        receipt=receipt if receipt.get("status") == "cleaned" else None,
+                        error=receipt.get("error"),
+                    )
             raise
     cleanup_paths = list(dict.fromkeys(
         spec.get("cleanup_paths", []) + automatic_output_cleanup_paths(node, spec)
