@@ -380,9 +380,10 @@ class JobQueue:
                 "ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, "
                 "COALESCE(last_reconciled_at, updated_at), created_at, job_id LIMIT ?",
                 (
-                    include_mlflow, include_mlflow,
+                    include_mlflow,
                     time.time() - source_cleanup_retry_seconds,
-                    include_mlflow, limit,
+                    include_mlflow,
+                    limit,
                 ),
             ).fetchall()
             states = self._dependency_snapshot(connection)
