@@ -3,6 +3,8 @@
 import json
 import os
 from pathlib import Path
+import threading
+import time
 from typing import List, Optional, Union
 
 from fastapi import FastAPI, HTTPException, Query
@@ -134,6 +136,38 @@ def create_app(config_path=None, queue=None):
     app.state.assets = registry
     app.state.projects = project_registry
     app.state.cleanup = cleanup
+    cluster_cache = {}
+    cluster_cache_updated_at = 0.0
+    cluster_refresh_lock = threading.Lock()
+
+    def refresh_cluster_cache():
+        nonlocal cluster_cache, cluster_cache_updated_at
+        if not cluster_refresh_lock.acquire(blocking=False):
+            return
+        try:
+            nodes = cluster_status(config, password=ssh_password)
+            reservations = job_queue.reservations_by_node()
+            for node_id, node in nodes.items():
+                node["reserved_gpu_indices"] = reservations.get(node_id, [])
+            cluster_cache = nodes
+            cluster_cache_updated_at = time.monotonic()
+        finally:
+            cluster_refresh_lock.release()
+
+    def get_cached_cluster(force_refresh=False):
+        if force_refresh or time.monotonic() - cluster_cache_updated_at >= 10:
+            threading.Thread(target=refresh_cluster_cache, daemon=True).start()
+        if cluster_cache:
+            return cluster_cache
+        return {
+            node_id: {"node_id": node_id, "status": "checking", "gpus": [], "disks": []}
+            for node_id, node in config.get("nodes", {}).items()
+            if node.get("enabled", True)
+        }
+
+    if any(node.get("enabled", True) for node in config.get("nodes", {}).values()):
+        threading.Thread(target=refresh_cluster_cache, daemon=True).start()
+
     dashboard = Path(__file__).with_name("dashboard")
     app.mount("/dashboard", StaticFiles(directory=dashboard), name="dashboard")
 
@@ -146,12 +180,8 @@ def create_app(config_path=None, queue=None):
         return {"status": "ok"}
 
     @app.get("/api/cluster")
-    def get_cluster():
-        nodes = cluster_status(config, password=ssh_password)
-        reservations = job_queue.reservations_by_node()
-        for node_id, node in nodes.items():
-            node["reserved_gpu_indices"] = reservations.get(node_id, [])
-        return nodes
+    def get_cluster(refresh: bool = False):
+        return get_cached_cluster(force_refresh=refresh)
 
     @app.get("/api/cluster/history")
     def get_cluster_history(hours: int = 24, node_id: Optional[str] = None):

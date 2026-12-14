@@ -9,7 +9,7 @@
     return amount.toFixed(unit ? 1 : 0) + ' ' + units[unit];
   };
   const date = (value) => value ? new Date(Number(value) * 1000).toLocaleString('zh-CN', {month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}) : '—';
-  const statusLabel = {preview:'预览',applied:'已执行',partially_applied:'部分完成',online:'在线',offline:'离线',enabled:'已启用',disabled:'已停用',queued:'排队中',running:'运行中',succeeded:'已完成',failed:'失败',cancelled:'已取消',cleaned:'已清理',pending:'待清理',unsupported:'不支持',not_requested:'未申请',orphaned:'需检查'};
+  const statusLabel = {preview:'预览',applied:'已执行',partially_applied:'部分完成',online:'在线',offline:'离线',checking:'检查中',enabled:'已启用',disabled:'已停用',queued:'排队中',running:'运行中',succeeded:'已完成',failed:'失败',cancelled:'已取消',cleaned:'已清理',pending:'待清理',unsupported:'不支持',not_requested:'未申请',orphaned:'需检查'};
   const pill = (status) => `<span class="status-pill ${esc(status)}">${esc(statusLabel[status] || status || '未知')}</span>`;
   async function api(path, options = {}, write = false) {
     const response = await fetch(path, { ...options, headers: { ...(options.body ? {'Content-Type':'application/json'} : {}), ...(options.headers || {}) } });
@@ -551,11 +551,12 @@
       updateOomRetryButton();
     }
   }
-  async function refreshAll() {
+  async function refreshAll(forceClusterRefresh = false) {
     if (state.page === 'projects') void loadProject(true);
     if (state.busy) return; state.busy = true;
     try {
-      const results=await Promise.allSettled([api('/api/cluster'),api('/api/jobs?limit=1000'),api('/api/assets?limit=100'),api('/api/cluster/nodes'),api('/api/storage/assets-summary')]);
+      const clusterPath = forceClusterRefresh ? '/api/cluster?refresh=true' : '/api/cluster';
+      const results=await Promise.allSettled([api(clusterPath),api('/api/jobs?limit=1000'),api('/api/assets?limit=100'),api('/api/cluster/nodes'),api('/api/storage/assets-summary')]);
       const errors=[];
       if(results[0].status==='fulfilled')state.nodes=results[0].value;else errors.push('服务器状态：'+results[0].reason.message);
       if(results[1].status==='fulfilled')state.jobs=results[1].value;else errors.push('任务列表：'+results[1].reason.message);
@@ -661,7 +662,7 @@
   });
   $('#history-node').addEventListener('change',()=>{lastHistoryRequest=0;void loadClusterHistory(true);});
   $('#history-hours').addEventListener('change',()=>{lastHistoryRequest=0;void loadClusterHistory(true);});
-  $('#disconnect').addEventListener('click',refreshAll);$('#refresh').addEventListener('click',refreshAll);
+  $('#disconnect').addEventListener('click',()=>refreshAll(true));$('#refresh').addEventListener('click',()=>refreshAll(true));
   $('#add-node-open').addEventListener('click',()=>{$('#node-form').reset();$('#node-form-error').textContent='';$('#node-dialog').showModal();});
   $('#close-node-dialog').addEventListener('click',()=>$('#node-dialog').close());$('#cancel-node-dialog').addEventListener('click',()=>$('#node-dialog').close());
   $('#cluster-configured-list').addEventListener('click',async event=>{const button=event.target.closest('[data-node-action]');if(!button)return;const id=button.dataset.nodeId;try{if(button.dataset.nodeAction==='remove')await api(`/api/cluster/nodes/${encodeURIComponent(id)}`,{method:'DELETE'},true);else await api(`/api/cluster/nodes/${encodeURIComponent(id)}/enable`,{method:'POST'},true);toast(button.dataset.nodeAction==='remove'?'服务器已停用':'服务器已启用');await refreshAll();}catch(error){toast(error.message,true);}});
