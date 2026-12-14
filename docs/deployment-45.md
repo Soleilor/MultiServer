@@ -1,10 +1,20 @@
 # MultiServer on node 45
 
-Latest deployed code: December 14, 2026, commit `9f3fa21`.
+Latest deployed code: December 14, 2026, commit `319e93a`.
 
 ## Current deployment
 
-The editable checkout at `/home/Liq/.local/share/multiserver/source` is clean at `9f3fa21`. Before rollout, copies of the prior tree are stored under `~/.local/share/multiserver/backups/source-pre-b3daec2-20261214/source` and `~/.local/share/multiserver/backups/source-pre-9f3fa21-20261214/source`. The Python environment imports the package from the editable checkout. No dependencies changed.
+The editable checkout at `/home/Liq/.local/share/multiserver/source` is clean at `319e93a` on `codex/multiserver-v0`. The Python environment imports the package from that checkout. The pre-update tree is backed up at `~/.local/share/multiserver/backups/source-pre-c563d6f-20261214/source`, with an earlier backup at `~/.local/share/multiserver/backups/source-pre-319e93a-20261214/source`. No dependencies changed.
+
+On December 14, 2026, the Dashboard/API and scheduler updates were deployed while the queue had no queued or running jobs. The initial scheduler launch exposed a SQL binding-count error in cleanup retry selection. Commit `319e93a` corrected it, and the scheduler process remained alive on a subsequent check. API health returned `ok`; all eight configured nodes (198, 213, 36, 37, 39, 43, 45 and bed0) reported online. `/api/jobs?limit=1000` returned HTTP 200 in about 0.11 seconds. The cluster endpoint returns the latest cached telemetry immediately and refreshes node telemetry in the background. The live queue contains 93 cancelled, 61 failed and 145 succeeded records, with no queued or running tasks.
+
+The Dashboard job-list routes now read SQLite without performing remote reconciliation. The scheduler owns worker polling and cleanup. Source-input cleanup attempts default to a 15-second timeout, failed attempts wait five minutes before retrying, and each scheduler cycle reconciles all running jobs plus at most one terminal follow-up. Five historical source-cache cleanup records remain failed after SSH timeouts to node 43, so deletion of those worker copies is unverified.
+
+## Remaining workflow gaps
+
+`source_inputs` can resolve and stage exact data paths from configured roots, but `working_directory` still names a directory that must already exist on the selected worker. MultiServer does not yet locate and stage a source code repository as the execution workspace. Submission resolves declared inputs and registered-asset requirements before enqueueing, but it does not yet reject every statically impossible GPU/environment request with a placement report. The scheduler evaluates live GPU utilization, reservations, CPU, memory and node restrictions at dispatch time. A temporarily busy or offline cluster can leave a valid job queued without a clear per-job waiting reason in the Dashboard.
+
+The archive failover implementation is deployed in code, but the private node 45 configuration currently has only the primary `storage.root` and no `fallbacks`. Publication failover to the node 37 archive is therefore not enabled. The existing archive root and asset locations remain unchanged.
 
 The API health endpoint returned `ok`. Live OpenAPI shows `source_inputs` as a union of an absolute string path or a structured object with required `path` and optional `name` and `node_id`. The Dashboard serves the path-only example. API, scheduler, Mihomo and MLflow tmux sessions are present. The API was restarted for the schema-only follow-up while the scheduler session remained running.
 
@@ -12,9 +22,9 @@ At 17:50 CST, four jobs were queued and two were running. Their source-input cle
 
 The scheduler and API restart preserved queued records. No Worker was running at the pre-restart database check. After recovery the scheduler started queued work; it was not restarted during the later OpenAPI update. A read-only live path-resolution probe through node 45 found the archived README at node 37 and created no queue record. No production task was submitted to test automatic path discovery together with staging, so verification combines that live lookup with the 78 passing targeted local tests, live OpenAPI and Dashboard checks, and the earlier isolated live source-staging smoke from node 37 to bed0.
 
-## Archive capacity failover implementation in progress — December 14, 2026
+## Archive capacity failover code — December 14, 2026
 
-Commit `7f7a493` on `codex/multiserver-v0` adds ordered archive roots, per-root live free-space checks, a configurable post-write reserve, resumable publication across configured roots, and path-based routing for existing assets, metric JSON, archive verification and staging previews. The primary target can retain 300 GiB and new runs can fall back to node 37. The archive root `/home/Liq/Code/ResearchHub-archive/MultiServer/artifacts` was created on node 37. At the latest read-only check, node 45 had about 172 GB free on `/home`, node 37 had about 982 GB free, and the queue had seven queued jobs, no running jobs, no pending archive follow-ups, and one pending cleanup follow-up. The commit is pushed to GitHub but is not deployed on node 45. The live cluster configuration is unchanged. The API and scheduler remain running while queued work is present. The full local suite passed 293 tests. A production path-only submit and archive failover check is still outstanding.
+Commit `7f7a493` on `codex/multiserver-v0` adds ordered archive roots, per-root live free-space checks, a configurable post-write reserve, resumable publication across configured roots, and path-based routing for existing assets, metric JSON, archive verification and staging previews. The primary target can retain 300 GiB and new runs can fall back to node 37. The archive root `/home/Liq/Code/ResearchHub-archive/MultiServer/artifacts` was created on node 37. At the latest read-only check, node 45 had about 172 GB free on `/home`, node 37 had about 982 GB free, and the queue had seven queued jobs, no running jobs, no pending archive follow-ups, and one pending cleanup follow-up. The implementation is deployed in commit `319e93a`; the live cluster configuration remains unchanged and has no fallback target. The API and scheduler remain running while queued work is present. The full local suite passed 293 tests. A production path-only submit and archive failover check is still outstanding.
 
 ## Earlier deployment record — 115ac40
 
