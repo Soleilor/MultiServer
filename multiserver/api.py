@@ -3,7 +3,7 @@
 import json
 import os
 from pathlib import Path
-from typing import Any, List, Optional
+from typing import List, Optional, Union
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
@@ -22,6 +22,15 @@ from .node_registry import ActiveNodeJobsError, NodeAlreadyExistsError, NodeRegi
 from .source_inputs import resolve_source_inputs
 
 
+class SourceInputLocation(BaseModel):
+    class Config:
+        extra = "forbid"
+
+    name: Optional[StrictStr] = None
+    node_id: Optional[StrictStr] = None
+    path: StrictStr
+
+
 class JobSubmission(BaseModel):
     name: str
     priority: StrictInt = Field(default=0, ge=-1000, le=1000)
@@ -37,7 +46,7 @@ class JobSubmission(BaseModel):
     parameters: dict = Field(default_factory=dict)
     inputs: list[str] = Field(default_factory=list)
     input_requirements: list[dict] = Field(default_factory=list)
-    source_inputs: list[Any] = Field(default_factory=list)
+    source_inputs: list[Union[StrictStr, SourceInputLocation]] = Field(default_factory=list)
     outputs: list[str] = Field(default_factory=list)
     cleanup_paths: list[str] = Field(default_factory=list)
     depends_on: list[str] = Field(default_factory=list)
