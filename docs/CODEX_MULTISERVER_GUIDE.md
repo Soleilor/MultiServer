@@ -47,9 +47,9 @@
 
 ## 目录索引
 
-MultiServer 在控制端 SQLite 数据库中维护各节点已配置目录根的树索引。索引保存路径、文件类型、大小、修改时间和权限位等元数据，不读取文件内容或计算哈希。归档根和配置的备份根也纳入索引。`file_requirements` 会在提交时直接查索引，无须 Codex 先逐台服务器搜索或复制文件。
+MultiServer 只索引各节点 `file_index_roots` 中明确配置的 FRB 文件夹，在控制端 SQLite 数据库中维护这些目录的树索引。其他目录、`asset_source_roots`、通用归档根和备份根均不会因此被遍历。索引保存路径、文件类型、大小、修改时间和权限位等元数据，不读取文件内容或计算哈希。`file_requirements` 会在提交时直接查索引，无须 Codex 先逐台服务器搜索或复制文件。
 
-初次使用或新增目录根后，通过 MCP `list_file_index_roots` 查看根目录和扫描状态，用 `refresh_file_index` 启动扫描。全量刷新会合并同一节点上互相包含的目录根，避免重复遍历；指定 `root_path` 时只扫描该根。也可在 CLI 使用：
+只把需要检索的 FRB 文件夹绝对路径配置到对应节点的 `file_index_roots`。不要把用户主目录或其他项目目录加入索引范围。首次扫描前先用 MCP `list_file_index_roots` 确认列出的路径都是 FRB 文件夹，再用 `refresh_file_index` 启动扫描。全量刷新会合并同一节点上互相包含的 FRB 根目录，避免重复遍历；指定 `root_path` 时只扫描该根。也可在 CLI 使用：
 
 ```bash
 multiserver --config "$HOME/.config/multiserver/cluster.json" storage index status
@@ -57,7 +57,7 @@ multiserver --config "$HOME/.config/multiserver/cluster.json" storage index scan
 multiserver --config "$HOME/.config/multiserver/cluster.json" storage index search --filename events-v4.h5
 ```
 
-Dashboard 的“存储”页面提供相同的索引查看、搜索和刷新操作。任务完成时，MultiServer 会把声明的产物、归档和备份位置增量写入索引。任务清理成功后，相应路径会被标记为不存在。人工或其他程序在服务器上直接改动的内容不会实时监视，需要刷新受影响的根目录。完整扫描才会将未找到的旧条目标记为不存在，权限错误导致的部分扫描保留原有条目。
+Dashboard 的“存储”页面提供相同的索引查看、搜索和刷新操作。索引及刷新操作只针对已配置的 FRB 根目录。任务产物只有位于这些 FRB 根目录中时，才属于这份目录索引。人工或其他程序在服务器上直接改动的内容不会实时监视，需要刷新对应 FRB 根目录。完整扫描才会将未找到的旧条目标记为不存在，权限错误导致的部分扫描保留原有条目。
 
 ## 预检与错误处理
 
