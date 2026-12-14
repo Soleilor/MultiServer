@@ -20,6 +20,29 @@ class JobQueueTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_source_input_cache_cleanup_is_reconciled_after_terminal_state(self):
+        job = self.queue.submit({
+            "name": "source-backed", "source_inputs": [
+                {"name": "events", "node_id": "source", "path": "/data/events.h5"},
+            ],
+        })
+        node = {
+            "status": "online", "cpu_count": 4,
+            "memory": {"MemAvailable": 4 * 1024 ** 3},
+            "disks": [{"available_bytes": 10 * 1024 ** 3}], "gpus": [],
+        }
+        reserved = self.queue.reserve_next({"worker": node})
+        self.queue.start(job["job_id"], "worker", 123, "/tmp/state", "/tmp/log")
+        terminal = self.queue.finish(job["job_id"], "succeeded")
+        self.assertEqual(terminal["source_input_cleanup_status"], "pending")
+        candidates = self.queue.list_reconciliation_candidates()
+        self.assertIn(job["job_id"], [item["job_id"] for item in candidates])
+        cleaned = self.queue.set_source_input_cleanup(
+            job["job_id"], "cleaned", receipt={"deleted": True},
+        )
+        self.assertEqual(cleaned["source_input_cleanup_receipt"]["deleted"], True)
+        self.assertNotIn(job["job_id"], [item["job_id"] for item in self.queue.list_reconciliation_candidates()])
+
     def test_reserved_gpu_indices_are_visible_until_job_finishes(self):
         cluster = {
             "node-a": {

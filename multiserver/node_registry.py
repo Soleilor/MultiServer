@@ -14,7 +14,7 @@ ENVIRONMENT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]*")
 NODE_FIELDS = {
     "ssh_host", "audit_paths", "usage_paths", "worker_state_dir",
     "worker_asset_cache", "worker_fetch_launcher", "weft_host",
-    "managed_temporary_roots", "ssh_password_env", "environments",
+    "managed_temporary_roots", "asset_source_roots", "ssh_password_env", "environments",
 }
 
 
@@ -41,6 +41,7 @@ class NodeRegistry:
                     "enabled": node.get("enabled", True),
                     "audit_paths": list(node.get("audit_paths", [])),
                     "managed_temporary_roots": list(node.get("managed_temporary_roots", [])),
+                    "asset_source_roots": list(node.get("asset_source_roots", [])),
                     "environments": sorted(node.get("environments", {})),
                 }
                 for node_id, node in sorted(config.get("nodes", {}).items())
@@ -98,7 +99,7 @@ class NodeRegistry:
             raise ValueError("Unsupported node setting(s): " + ", ".join(unknown))
         if not isinstance(node.get("ssh_host"), str) or not NODE_ID.fullmatch(node["ssh_host"]):
             raise ValueError("ssh_host must be an SSH alias or host name without spaces")
-        for field in ("audit_paths", "usage_paths", "managed_temporary_roots"):
+        for field in ("audit_paths", "usage_paths", "managed_temporary_roots", "asset_source_roots"):
             values = node.get(field, [] if field == "usage_paths" else None)
             if field == "audit_paths" and (not isinstance(values, list) or not values):
                 raise ValueError("audit_paths must contain at least one absolute path")

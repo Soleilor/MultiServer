@@ -35,6 +35,7 @@ from .node_registry import NodeRegistry
 from .oom import analyze_gpu_oom
 from .credentials import password_for_node
 from .input_requirements import resolve_job_inputs
+from .source_inputs import validate_source_inputs
 
 
 ENDPOINT_SOURCE = Path(__file__).with_name("endpoint.py")
@@ -118,6 +119,133 @@ def call_endpoint(host, operation, password=None, timeout=25, **data):
     ])
     output = run_ssh(host, command, password=password, input_data=json.dumps(data), timeout=timeout)
     return json.loads(output)
+
+
+def stream_remote_input(source_host, source_path, target_host, target_path,
+                       source_password=None, target_password=None, timeout=86400):
+    """Stream a server-side input through the controller without a local disk copy."""
+    source = Path(source_path)
+    source_command = "cd -- {} && tar -cf - -- {}".format(
+        shlex.quote(str(source.parent)), shlex.quote(source.name),
+    )
+    target_command = "tar -xf - -C {} --no-same-owner --no-same-permissions".format(
+        shlex.quote(target_path),
+    )
+
+    def ssh_process(host, remote_command, password, stdin=None, stdout=None):
+        command = ["ssh", "-T", "-o", "ConnectTimeout=8"]
+        environment = os.environ.copy()
+        if host is None:
+            return subprocess.Popen(["bash", "-lc", remote_command], stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL, env=environment)
+        if password is not None:
+            sshpass = shutil.which("sshpass") or environment.get("MULTISERVER_SSHPASS_BIN")
+            if not sshpass:
+                raise RuntimeError("Password SSH requires the local sshpass executable")
+            command = [sshpass, "-e", *command, "-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "PubkeyAuthentication=no"]
+            environment["SSHPASS"] = password
+        else:
+            command += ["-o", "BatchMode=yes"]
+        command += [identifier(host), remote_command]
+        return subprocess.Popen(command, stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL, env=environment)
+
+    source_process = ssh_process(source_host, source_command, source_password, stdout=subprocess.PIPE)
+    target_process = None
+    try:
+        target_process = ssh_process(target_host, target_command, target_password, stdin=source_process.stdout)
+        source_process.stdout.close()
+        target_process.communicate(timeout=timeout)
+        source_process.wait(timeout=timeout)
+        if source_process.returncode or target_process.returncode:
+            raise RuntimeError(
+                "Server-to-server input transfer failed (source {}, destination {})".format(
+                    source_process.returncode, target_process.returncode,
+                )
+            )
+    except Exception:
+        if target_process is not None and target_process.poll() is None:
+            target_process.kill()
+            target_process.communicate()
+        if source_process.poll() is None:
+            source_process.kill()
+            source_process.communicate()
+        raise
+
+
+def prepare_worker_source_inputs(config, job, node, password=None):
+    sources = job["spec"].get("source_inputs", [])
+    if not sources:
+        return {}, []
+    if config.get("scheduler", {}).get("backend", "ssh") == "weft":
+        raise RuntimeError("source_inputs currently require the SSH execution backend")
+    cache_root = node.get("worker_asset_cache", "~/.cache/multiserver/assets")
+    target_host = node.get("ssh_host")
+    target_password = password_for_node(config, job["assigned_node"], password)
+    paths = {}
+    manifest = []
+    try:
+        for source in sources:
+            source_node = config["nodes"][source["node_id"]]
+            source_password = password_for_node(config, source["node_id"], password)
+            inspection = call_endpoint(
+                source_node.get("ssh_host"), "inspect_source_input",
+                password=source_password, path=source["path"],
+                allowed_roots=source_node.get("asset_source_roots", []), timeout=3600,
+            )
+            manifest.append({
+                "name": source["name"], "node_id": source["node_id"],
+                "path": source["path"], "kind": inspection["kind"],
+                "files": inspection["files"],
+            })
+            if source["node_id"] == job["assigned_node"]:
+                paths[source["name"]] = inspection["path"]
+                continue
+            expected = {
+                item["relative_path"]: (item["size_bytes"], int(item["mtime_ns"] / 1_000_000_000))
+                for item in inspection["files"]
+            }
+            cache = call_endpoint(
+                target_host, "prepare_source_cache", password=target_password,
+                root=cache_root, job_id=job["job_id"], name=source["name"], timeout=60,
+            )
+            stream_remote_input(
+                source_node.get("ssh_host"), source["path"], target_host,
+                cache["path"], source_password=source_password,
+                target_password=target_password,
+                timeout=config.get("source_input_transfer_timeout_seconds", 86400),
+            )
+            staged = call_endpoint(
+                target_host, "inspect_source_input", password=target_password,
+                path=cache["path"] + "/" + Path(source["path"]).name,
+                allowed_roots=[cache["path"]], timeout=3600,
+            )
+            actual = {
+                item["relative_path"]: (item["size_bytes"], int(item["mtime_ns"] / 1_000_000_000))
+                for item in staged["files"]
+            }
+            if actual != expected:
+                raise RuntimeError("Staged input differs from its source by file path, size or modification time: " + source["name"])
+            paths[source["name"]] = staged["path"]
+    except Exception:
+        cleanup_worker_source_inputs(config, job, node, password=password, raise_errors=False)
+        raise
+    return paths, manifest
+
+
+def cleanup_worker_source_inputs(config, job, node, password=None, raise_errors=True):
+    if not job["spec"].get("source_inputs") or not job.get("assigned_node"):
+        return {"deleted": True, "status": "not_requested"}
+    try:
+        result = call_endpoint(
+            node.get("ssh_host"), "cleanup_source_cache",
+            password=password_for_node(config, job["assigned_node"], password),
+            root=node.get("worker_asset_cache", "~/.cache/multiserver/assets"),
+            job_id=job["job_id"], timeout=3600,
+        )
+        return dict(result, status="cleaned")
+    except Exception as exc:
+        if raise_errors:
+            raise
+        return {"status": "failed", "error": str(exc)}
 
 
 def transfer(source, target, *, host=None, upload=False, resume=False, password=None):
@@ -366,6 +494,8 @@ def run_next_job(config, queue, password=None):
         ))
         remote = None
         try:
+            if spec.get("source_inputs"):
+                raise RuntimeError("source_inputs require the SSH execution backend")
             host = node.get("weft_host") or node.get("ssh_host")
             if not host:
                 raise ValueError(f"No Weft host configured for node {job['assigned_node']}")
@@ -404,13 +534,20 @@ def run_next_job(config, queue, password=None):
     state_dir = node.get("worker_state_dir", "~/.local/state/multiserver/jobs")
     remote = None
     try:
-        paths = prepare_worker_inputs(
+        asset_paths = prepare_worker_inputs(
             config, node, spec, password=node_password, worker_password=password,
         )
-        queue.acquire_cache_leases(job["job_id"], job["assigned_node"], paths)
+        source_paths, source_manifest = prepare_worker_source_inputs(
+            config, job, node, password=password,
+        )
+        if source_manifest:
+            queue.set_source_input_manifest(job["job_id"], source_manifest)
+        input_paths = dict(asset_paths)
+        input_paths.update(source_paths)
+        queue.acquire_cache_leases(job["job_id"], job["assigned_node"], asset_paths)
         env = dict(spec.get("env", {}))
-        if paths:
-            env["MULTISERVER_INPUTS_JSON"] = json.dumps(paths)
+        if input_paths:
+            env["MULTISERVER_INPUTS_JSON"] = json.dumps(input_paths)
         remote = call_endpoint(
             node.get("ssh_host"), "launch_job", password=node_password,
             job_id=job["job_id"], command=resolved_execution_command(job, spec),
@@ -559,7 +696,7 @@ def refresh_job(config, queue, job, password=None):
                     cleanup_manifest=remote.get("cleanup_manifest"),
                 )
             elif remote.get("status") == "stale":
-                return queue.finish(
+                job = queue.finish(
                     job["job_id"], "failed",
                     error="Worker disappeared before recording a terminal state",
                 )
@@ -661,6 +798,17 @@ def refresh_job(config, queue, job, password=None):
             )
         except Exception as exc:
             job = queue.set_job_cleanup(job["job_id"], "failed", error=str(exc))
+    if (
+        job["state"] in ("succeeded", "failed", "cancelled")
+        and job["spec"].get("source_inputs")
+        and job.get("source_input_cleanup_status") in ("pending", "failed")
+    ):
+        try:
+            node = node_for_job(config, job)
+            receipt = cleanup_worker_source_inputs(config, job, node, password=password)
+            job = queue.set_source_input_cleanup(job["job_id"], "cleaned", receipt=receipt)
+        except Exception as exc:
+            job = queue.set_source_input_cleanup(job["job_id"], "failed", error=str(exc))
     if config.get("mlflow") and job["state"] in ("succeeded", "failed", "cancelled"):
         try:
             job = sync_mlflow_run(config, queue, job, password=password)
@@ -821,6 +969,7 @@ def archive_job_outputs(config, queue, job, password=None, claimed=False):
             "git_revision": spec.get("git_revision"),
             "seed": spec.get("seed"),
             "input_assets": spec.get("inputs", []),
+            "source_input_manifest": job.get("source_input_manifest", []),
             "dataset_version": spec.get("dataset_version"),
             "job_id": job["job_id"],
             "execution_backend": job.get("execution_backend", "ssh"),
@@ -1105,6 +1254,7 @@ def parser():
     add_node.add_argument("--ssh-host", required=True)
     add_node.add_argument("--audit-path", action="append", required=True)
     add_node.add_argument("--usage-path", action="append", default=[])
+    add_node.add_argument("--asset-source-root", action="append", default=[])
     add_node.add_argument("--worker-state-dir")
     add_node.add_argument("--worker-asset-cache")
     add_node.add_argument("--worker-fetch-launcher")
@@ -1277,11 +1427,11 @@ def main():
         elif args.command == "jobs":
             if args.jobs_command == "submit":
                 spec = yaml.safe_load(args.spec.read_text())
-                spec = resolve_job_inputs(spec, registry)
+                spec = validate_source_inputs(resolve_job_inputs(spec, registry), config)
                 result = queue.submit(spec)
             elif args.jobs_command == "sweep":
                 spec = yaml.safe_load(args.spec.read_text())
-                spec = resolve_job_inputs(spec, registry)
+                spec = validate_source_inputs(resolve_job_inputs(spec, registry), config)
                 sweep_id, specifications = expand_parameter_sweep(spec)
                 jobs = queue.submit_many(specifications)
                 result = {"sweep_id": sweep_id, "job_count": len(jobs), "jobs": jobs}
@@ -1344,6 +1494,7 @@ def main():
                     "ssh_host": args.ssh_host,
                     "audit_paths": args.audit_path,
                     "usage_paths": args.usage_path,
+                    "asset_source_roots": args.asset_source_root,
                     "environments": parse_environment_launchers(args.environment_launcher),
                 }
                 for field, value in (

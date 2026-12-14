@@ -69,6 +69,9 @@ class JobQueue:
                 ("source_snapshot_path", "TEXT"),
                 ("source_snapshot_status", "TEXT NOT NULL DEFAULT 'not_requested'"),
                 ("source_snapshot_error", "TEXT"), ("priority", "INTEGER NOT NULL DEFAULT 0"),
+                ("source_input_cleanup_status", "TEXT NOT NULL DEFAULT 'not_requested'"),
+                ("source_input_cleanup_error", "TEXT"), ("source_input_cleanup_receipt_json", "TEXT"),
+                ("source_input_manifest_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("cleanup_status", "TEXT NOT NULL DEFAULT 'not_requested'"),
                 ("cleanup_manifest_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("cleanup_receipt_json", "TEXT"), ("cleanup_error", "TEXT"),
@@ -233,6 +236,9 @@ class JobQueue:
         record["cleanup_manifest"] = json.loads(record.pop("cleanup_manifest_json", "[]"))
         receipt = record.pop("cleanup_receipt_json", None)
         record["cleanup_receipt"] = json.loads(receipt) if receipt else None
+        source_receipt = record.pop("source_input_cleanup_receipt_json", None)
+        record["source_input_cleanup_receipt"] = json.loads(source_receipt) if source_receipt else None
+        record["source_input_manifest"] = json.loads(record.pop("source_input_manifest_json", "[]"))
         return record
 
     def submit(self, spec, parent_job_id=None):
@@ -347,6 +353,8 @@ class JobQueue:
                     OR cleanup_status IN ('pending','running','failed')
                 OR (? AND mlflow_status NOT IN ('synced','skipped'))
             ))
+            OR (state IN ('succeeded','failed','cancelled')
+                AND source_input_cleanup_status IN ('pending','failed'))
             OR (? AND state IN ('failed','cancelled')
                 AND mlflow_status NOT IN ('synced','skipped'))
         """
@@ -490,10 +498,11 @@ class JobQueue:
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             cursor = connection.execute(
-                "UPDATE jobs SET state='running',assigned_node=?,worker_pid=?,remote_state_path=?,log_path=?,execution_backend=?,backend_job_id=?,backend_source_pin=?,execution_working_directory=?,source_snapshot_path=?,source_snapshot_status=?,source_snapshot_error=NULL,cleanup_status=?,cleanup_error=?,cleanup_manifest_json='[]',cleanup_receipt_json=NULL,updated_at=? WHERE job_id=? AND state='queued' AND assigned_node=?",
+                "UPDATE jobs SET state='running',assigned_node=?,worker_pid=?,remote_state_path=?,log_path=?,execution_backend=?,backend_job_id=?,backend_source_pin=?,execution_working_directory=?,source_snapshot_path=?,source_snapshot_status=?,source_snapshot_error=NULL,source_input_cleanup_status=?,source_input_cleanup_error=NULL,source_input_cleanup_receipt_json=NULL,cleanup_status=?,cleanup_error=?,cleanup_manifest_json='[]',cleanup_receipt_json=NULL,updated_at=? WHERE job_id=? AND state='queued' AND assigned_node=?",
                 (node_id, worker_pid, state_path, log_path, execution_backend, backend_job_id, backend_source_pin,
                  execution_working_directory, source_snapshot_path,
                  "ready" if source_snapshot_path else "not_requested",
+                 "pending" if json.loads(connection.execute("SELECT spec_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()["spec_json"]).get("source_inputs") else "not_requested",
                  cleanup_status, cleanup_error,
                  now, job_id, node_id),
             )
@@ -519,6 +528,32 @@ class JobQueue:
             row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
         if row is None:
             raise ValueError(f"Unknown job ID: {job_id}")
+        return self._record(row)
+
+    def set_source_input_manifest(self, job_id, manifest):
+        if not isinstance(manifest, list) or any(not isinstance(item, dict) for item in manifest):
+            raise ValueError("source input manifest must be a list of objects")
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE jobs SET source_input_manifest_json=?,updated_at=? WHERE job_id=?",
+                (json.dumps(manifest, sort_keys=True), time.time(), job_id),
+            )
+        if cursor.rowcount != 1:
+            raise ValueError("Unknown job ID: " + job_id)
+        return self.get(job_id)
+
+    def set_source_input_cleanup(self, job_id, status, receipt=None, error=None):
+        if status not in ("not_requested", "pending", "cleaned", "failed"):
+            raise ValueError("Invalid source input cleanup state: " + status)
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "UPDATE jobs SET source_input_cleanup_status=?,source_input_cleanup_receipt_json=?,source_input_cleanup_error=?,updated_at=? WHERE job_id=?",
+                (status, json.dumps(receipt, sort_keys=True) if receipt is not None else None,
+                 error, time.time(), job_id),
+            )
+            row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        if cursor.rowcount != 1:
+            raise ValueError("Unknown job ID: " + job_id)
         return self._record(row)
 
     def finish(self, job_id, state, error=None, cleanup_manifest=None):
@@ -732,6 +767,12 @@ class JobQueue:
                     "UPDATE cache_leases SET state='released',released_at=? WHERE job_id=? AND state='active'",
                     (now, job_id),
                 )
+                spec_row = connection.execute("SELECT spec_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+                if json.loads(spec_row["spec_json"]).get("source_inputs"):
+                    connection.execute(
+                        "UPDATE jobs SET source_input_cleanup_status='pending' WHERE job_id=?",
+                        (job_id,),
+                    )
             row = connection.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
             connection.commit()
         if row is None:
@@ -870,6 +911,23 @@ def _validate_spec(spec):
         raise ValueError("inputs must be a list of asset IDs")
     if spec.get("input_requirements"):
         raise ValueError("input_requirements must be resolved against the asset catalog before queue insertion")
+    source_inputs = spec.get("source_inputs", [])
+    if not isinstance(source_inputs, list):
+        raise ValueError("source_inputs must be a list of server path declarations")
+    source_names = set()
+    for item in source_inputs:
+        if (not isinstance(item, dict) or set(item) != {"name", "node_id", "path"}
+                or any(not isinstance(item.get(key), str) or not item[key] for key in ("name", "node_id", "path"))):
+            raise ValueError("source_inputs must contain name, node_id and path strings")
+        name, node_id, source_path = item["name"], item["node_id"], item["path"]
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) or name in source_names or name in inputs:
+            raise ValueError("source_inputs names must be safe, unique and distinct from asset IDs")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", node_id):
+            raise ValueError("source_inputs node_id is invalid")
+        source = Path(source_path)
+        if not source.is_absolute() or ".." in source.parts or str(source) != source_path or source_path == "/":
+            raise ValueError("source_inputs paths must be normalized absolute paths below a root")
+        source_names.add(name)
     if "input_resolution" in spec and (
         not isinstance(spec["input_resolution"], list)
         or any(not isinstance(item, dict) for item in spec["input_resolution"])

@@ -287,6 +287,29 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(result.json()[0]["spec"]["parameters"], {"dropout": 0.1})
         self.assertEqual(self.client.get("/api/experiments", params={"seed": "bad"}).status_code, 422)
 
+    def test_source_input_location_requires_configured_node_root(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            created = self.client.post("/api/cluster/nodes", json={
+                "node_id": "source-node", "ssh_host": "source-host",
+                "audit_paths": [str(root)], "asset_source_roots": [str(root)],
+            })
+            self.assertEqual(created.status_code, 201, created.text)
+            response = self.client.post("/api/jobs", json={
+                "name": "path-input-job", "command": ["python", "train.py"],
+                "working_directory": "/tmp",
+                "source_inputs": [{"name": "events", "node_id": "source-node", "path": str(root / "events.h5")}],
+            })
+            self.assertEqual(response.status_code, 201, response.text)
+            self.assertEqual(response.json()["spec"]["source_inputs"][0]["node_id"], "source-node")
+            rejected = self.client.post("/api/jobs", json={
+                "name": "outside-input-job", "command": ["true"],
+                "working_directory": "/tmp",
+                "source_inputs": [{"name": "secret", "node_id": "source-node", "path": "/etc/passwd"}],
+            })
+            self.assertEqual(rejected.status_code, 422)
+            self.assertEqual(self.queue.list(state="queued", limit=10)[0]["spec"]["name"], "path-input-job")
+
     def test_job_submission_accepts_safe_output_allowlist(self):
         response = self.client.post("/api/jobs", json={
             "name": "archive-job", "command": ["python", "run.py"],

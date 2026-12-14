@@ -50,9 +50,12 @@ class NodeRegistryTests(unittest.TestCase):
         result = self.registry.add("node-b", {
             "ssh_host": "lab-b", "audit_paths": ["/srv/b"],
             "managed_temporary_roots": ["/tmp/multiserver"],
+            "asset_source_roots": ["/srv/archive"],
         })
         self.assertEqual(result["managed_temporary_roots"], ["/tmp/multiserver"])
+        self.assertEqual(result["asset_source_roots"], ["/srv/archive"])
         self.assertEqual(self.registry.list()[1]["managed_temporary_roots"], ["/tmp/multiserver"])
+        self.assertEqual(self.registry.list()[1]["asset_source_roots"], ["/srv/archive"])
         with self.assertRaisesRegex(ValueError, "managed_temporary_roots"):
             self.registry.add("node-c", {
                 "ssh_host": "lab-c", "audit_paths": ["/srv/c"],

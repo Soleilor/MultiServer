@@ -1,5 +1,14 @@
 # MultiServer on node 45
 
+Latest deployment: December 14, 2026, commit `115ac40`. Historical dated entries below describe earlier snapshots and should be read as rollout history.
+
+- The node 45 source checkout was updated directly from `origin/codex/multiserver-v0` through the existing Mihomo proxy. Before updating, the full editable tree was copied to `~/.local/share/multiserver/backups/source-pre-115ac40-20261214-133937/source`; prior worktree changes were retained in Git stash `pre-deploy-115ac40-20261214-133937`.
+- The production queue had 125 terminal jobs and no queued, running or archive-followup tasks before deployment. Only the API and scheduler tmux sessions were restarted. Mihomo and MLflow remained running.
+- After startup, `/api/health` returned `ok`; `/api/cluster` reported 36, 37, 39, 43, 45, 198, 213 and bed0 online. The task queue remained terminal-only with no archive follow-ups. OpenAPI exposes `input_requirements` and asset dependency lineage. Dashboard JavaScript and CSS are served from `/dashboard/app.js` and `/dashboard/style.css`.
+- The editable package compiled and the new input-requirements, OOM and MLflow modules imported from the deployed source tree. No dependencies were changed during installation.
+- `/home/Liq/MultiServer-archive` is mode `0755`, allowing other accounts to read published files. Its `.staging` directory is mode `0700` and remains private to `liq` while uploads are incomplete. No permissions were changed in this deployment.
+
+Deployment snapshot: 2026-12-14.
 Deployment snapshot: 2026-12-14. Dated entries below retain their original check dates.
 
 - On 2026-12-13, the clean user-space checkout was fast-forwarded from `c73c9ca` through `6a6e6cf` to `ccb2e47`. The API and scheduler sessions were restarted with no queued or running jobs. Mihomo remained running. The health check passed, the node registry returned six configured servers, and telemetry reported all six online.
@@ -18,13 +27,13 @@ Deployment snapshot: 2026-12-14. Dated entries below retain their original check
 - Private cluster configuration: `/home/Liq/.config/multiserver/cluster.json`, mode 0600.
 - Credentials: `/home/Liq/.config/multiserver/credentials.env`, mode 0600. It stores only the Worker SSH password for CLI-to-worker authentication. It is outside Git.
 - Python environment: `/home/Liq/.local/share/multiserver/venv`.
-- SSH aliases and host keys for all six workers live in `~/.ssh/config` and `~/.ssh/known_hosts` on node 45. Host keys for 36, 37 and 213 were copied only after matching the control Mac's already-trusted fingerprints. Password authentication is used when key authentication is unavailable.
+- SSH aliases and host keys for the registered workers live in `~/.ssh/config` and `~/.ssh/known_hosts` on node 45. Host keys for 36, 37 and 213 were copied only after matching the control Mac's already-trusted fingerprints. Password authentication is used when key authentication is unavailable.
 - `sshpass` 1.06 is unpacked in user space at `~/.local/opt/sshpass-1.06/root/usr/bin/sshpass` because `liq` has no sudo access.
 - Mihomo v1.19.34 runs as a user-space tmux service. Its private config was migrated from the local Clash Verge profile to `~/.config/mihomo/config.yaml` with mode 0600. The mixed HTTP/SOCKS port is bound to `10.10.0.45:17890` for cluster-side outbound access. No external controller is enabled.
 
 The user systemd manager reports `Linger=no`, and `liq` is not a sudoer. The user systemd units are disabled. The persistent services run in tmux sessions `api`, `scheduler`, and `mihomo`; `deploy/multiserver-start-tmux.sh` starts them and is installed as an `@reboot` entry in `liq`'s crontab. The server has an active cron daemon. To inspect the sessions, run `tmux -L multiserver ls`. Logs are under `~/.local/share/multiserver/logs/`.
 
-The Dashboard URL is `http://10.10.0.45:8766/`. The Dashboard and REST API do not require account login or bearer tokens. Any client that can reach this address can submit, run and cancel jobs, and can access the API operations available to the cluster. The API health endpoint and cluster query returned all six configured nodes online. A smoke experiment submitted through the API was assigned to node 37 and completed successfully.
+The Dashboard URL is `http://10.10.0.45:8766/`. The Dashboard and REST API do not require account login or bearer tokens. Any client that can reach this address can submit, run and cancel jobs, and can access the API operations available to the cluster. Earlier API and cluster snapshots reported six configured nodes online; the latest December 14 check reported eight registered nodes online. A smoke experiment submitted through the API was assigned to node 37 and completed successfully.
 
 Storage remains provisional. On 2026-12-13, `/home` had about 347 GB free and reports no quota enabled. The current node 45 configuration has no independent backup target. Node 36 was used for an earlier backup smoke check, and the user later chose to keep the central archive on node 45. The user confirmed on 2026-12-13 that historical FRB file consolidation is complete. The historical archive has not been imported into the ResearchHub asset registry.
 
@@ -287,3 +296,9 @@ On December 14, 2026, the local source added `/api/experiments` filters for text
 On December 14, 2026, node 45 gained pre-enqueue resolution for job inputs. The API accepts `input_requirements`, matches exact filename and optional metadata or SHA-256 against registered assets, and stores resolved asset IDs plus provenance on the task. Only uniquely matched `verified` assets resolve. Missing, unverified and ambiguous matches return structured HTTP 422 errors without inserting jobs. The CLI uses the same catalog resolver. Only the API service restarted; the scheduler session and worker processes remained running. Before restart, the queue had no queued or running jobs. The previous API, asset registry, queue and CLI modules are backed up at `~/.local/share/multiserver/backups/input-requirements-20261214-132502/`.
 
 After restart, `/api/health` returned `ok`, and live OpenAPI included `input_requirements`. A REST submission with a unique nonexistent filename returned `input_resolution_failed` with reason `missing`; queued and running counts remained zero. A non-mutating lookup resolved a unique verified SHA-256 through the production catalog. The production CLI rejected another missing-file request without changing the queue. A fresh local REST-backed MCP process advertised the new selector schema and forwarded a structured missing-asset error. The local full Python suite passed 251 tests. No production experiment was submitted. The node 45 MCP server is the REST API; Codex starts its MCP adapter locally from the repository.
+
+## Server path inputs
+
+The MultiServer code now supports declaring exact server-side input locations with `source_inputs`. Configure each node's `asset_source_roots` to the absolute data roots the scheduler may read. On this cluster, the intended roots are bounded by each node's current configured audit roots, including `/home/Liq` on nodes 36/37/39/43/45, `/home/liqing` on 213, `/home/liq` on 198 and `/mnt/yanglab-public/zyz/frb` on bed0. These roots have not yet been written to the live cluster configuration.
+
+The SSH scheduler streams a declared input from its source host to the selected worker through an SSH tar pipeline. It does not use the Codex workstation or a controller disk staging copy. It preserves and checks file names, sizes and modification times, makes the source read-only, and removes the job-specific worker cache after terminal completion. The current production source tree and node configuration still need this update deployed.
