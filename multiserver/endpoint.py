@@ -1103,9 +1103,11 @@ def resolve_output_path(root, relative):
         current = current / part
         if current.is_symlink():
             raise ValueError("Symlinks are unsupported: " + str(current))
-    resolved = current.resolve(strict=True)
+    resolved = current.resolve(strict=False)
     if resolved != root and root not in resolved.parents:
         raise ValueError("Output path leaves its working directory: " + str(relative))
+    if not resolved.exists():
+        raise ValueError("Declared output does not exist: " + str(relative))
     return resolved
 
 
