@@ -347,11 +347,17 @@ class JobQueue:
             states = self._dependency_snapshot(connection)
         return [self._with_dependency_status(self._record(row), states) for row in rows]
 
-    def list_reconciliation_candidates(self, limit=1000, include_mlflow=False):
+    def list_reconciliation_candidates(
+        self, limit=1000, include_mlflow=False, source_cleanup_retry_seconds=300,
+    ):
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
             raise ValueError("limit must be between 1 and 1000")
         if not isinstance(include_mlflow, bool):
             raise ValueError("include_mlflow must be a Boolean")
+        if (not isinstance(source_cleanup_retry_seconds, int)
+                or isinstance(source_cleanup_retry_seconds, bool)
+                or source_cleanup_retry_seconds < 1):
+            raise ValueError("source_cleanup_retry_seconds must be a positive integer")
         candidate_filter = """
             state='running'
             OR (state='succeeded' AND (
@@ -362,7 +368,9 @@ class JobQueue:
                 OR (? AND mlflow_status NOT IN ('synced','skipped'))
             ))
             OR (state IN ('succeeded','failed','cancelled')
-                AND source_input_cleanup_status IN ('pending','failed'))
+                AND (source_input_cleanup_status='pending'
+                    OR (source_input_cleanup_status='failed'
+                        AND COALESCE(last_reconciled_at, 0) <= ?)))
             OR (? AND state IN ('failed','cancelled')
                 AND mlflow_status NOT IN ('synced','skipped'))
         """
@@ -371,7 +379,11 @@ class JobQueue:
                 "SELECT * FROM jobs WHERE " + candidate_filter + " "
                 "ORDER BY CASE state WHEN 'running' THEN 0 ELSE 1 END, "
                 "COALESCE(last_reconciled_at, updated_at), created_at, job_id LIMIT ?",
-                (include_mlflow, include_mlflow, limit),
+                (
+                    include_mlflow, include_mlflow,
+                    time.time() - source_cleanup_retry_seconds,
+                    include_mlflow, limit,
+                ),
             ).fetchall()
             states = self._dependency_snapshot(connection)
         return [self._with_dependency_status(self._record(row), states) for row in rows]

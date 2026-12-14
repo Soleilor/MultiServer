@@ -245,7 +245,7 @@ def cleanup_worker_source_inputs(config, job, node, password=None, raise_errors=
     if not job["spec"].get("source_inputs") or not job.get("assigned_node"):
         return {"deleted": True, "status": "not_requested"}
     try:
-        timeout = config.get("source_input_cleanup_timeout_seconds", 60)
+        timeout = config.get("source_input_cleanup_timeout_seconds", 15)
         if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 3600:
             raise ValueError("source_input_cleanup_timeout_seconds must be an integer from 1 to 3600")
         result = call_endpoint(
@@ -634,9 +634,14 @@ def scheduler_loop(config, database, interval=20, password=None, stop_when_idle=
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             print(json.dumps({"event": "scheduler_error", "error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
 
-        for job in queue.list_reconciliation_candidates(
-            limit=1000, include_mlflow=bool(config.get("mlflow")),
-        ):
+        candidates = queue.list_reconciliation_candidates(
+            limit=1000,
+            include_mlflow=bool(config.get("mlflow")),
+            source_cleanup_retry_seconds=config.get("source_input_cleanup_retry_seconds", 300),
+        )
+        running_jobs = [job for job in candidates if job["state"] == "running"]
+        terminal_followups = [job for job in candidates if job["state"] != "running"]
+        for job in running_jobs + terminal_followups[:1]:
             try:
                 refresh_job(config, queue, job, password=password)
             except Exception as exc:
@@ -830,7 +835,14 @@ def refresh_job(config, queue, job, password=None):
     if (
         job["state"] in ("succeeded", "failed", "cancelled")
         and job["spec"].get("source_inputs")
-        and job.get("source_input_cleanup_status") in ("pending", "failed")
+        and (
+            job.get("source_input_cleanup_status") == "pending"
+            or (
+                job.get("source_input_cleanup_status") == "failed"
+                and time.time() - float(job.get("last_reconciled_at") or 0)
+                >= config.get("source_input_cleanup_retry_seconds", 300)
+            )
+        )
     ):
         try:
             node = node_for_job(config, job)

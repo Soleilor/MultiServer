@@ -1,6 +1,7 @@
 (() => {
   const $ = (selector) => document.querySelector(selector);
   const state = { page: 'overview', jobs: [], assets: [], assetStorage: null, assetPage: { items: [], total: 0, limit: 50, offset: 0 }, assetRequest: 0, assetSearchTimer: null, nodes: {}, configuredNodes: [], jobState: '', cleanupPlan: null, cleanupHistory: null, busy: false, telemetryHistory: {}, selectedExperimentIds: new Set(), experimentResults: [], oomRetryJobId: null, oomRetryCandidates: [] };
+  let clusterRefreshToken = 0;
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   const bytes = (value) => {
     if (value == null) return '—';
@@ -67,6 +68,28 @@
       const disk = n.disks?.find(d => d.path.startsWith('/home')) || n.disks?.[0];
       return `<div class="node-row"><div><div class="node-title">服务器 ${esc(id)}</div><div class="node-host">${esc(n.hostname || '—')}</div></div><div class="node-gpu">${n.gpus?.length || 0} GPU <small>平均利用率 ${avg == null ? '—' : avg + '%'}</small></div><div class="node-resource">${disk ? `${bytes(disk.available_bytes)} 可用` : '磁盘 —'}<small class="muted">内存 ${memoryPercent(n.memory)}% 已用</small></div>${pill(n.status)}</div>`;
     }).join('') || '<div class="empty">暂无节点数据</div>';
+  }
+  function newestClusterSample(nodes) {
+    return Math.max(0, ...Object.values(nodes || {}).map(node => Number(node.telemetry_sampled_at) || 0));
+  }
+  function pollClusterRefresh(previousSample, token, attempts = 0) {
+    if (token !== clusterRefreshToken || attempts >= 15) return;
+    setTimeout(async () => {
+      if (token !== clusterRefreshToken) return;
+      try {
+        const nodes = await api('/api/cluster');
+        if (newestClusterSample(nodes) > previousSample) {
+          state.nodes = nodes;
+          renderCluster(); renderMetrics(); renderStorage();
+          $('#last-updated').textContent = '服务器状态更新于 ' + new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+          return;
+        }
+      } catch (error) {
+        toast('服务器状态：' + error.message, true);
+        return;
+      }
+      pollClusterRefresh(previousSample, token, attempts + 1);
+    }, 2000);
   }
   function renderHistoryChart(title, field, samples, color, maximum = 100) {
     const values = samples.map(sample => sample[field]);
@@ -554,6 +577,9 @@
   async function refreshAll(forceClusterRefresh = false) {
     if (state.page === 'projects') void loadProject(true);
     if (state.busy) return; state.busy = true;
+    const previousClusterSample = newestClusterSample(state.nodes);
+    if (forceClusterRefresh) clusterRefreshToken += 1;
+    const currentClusterRefreshToken = clusterRefreshToken;
     try {
       const clusterPath = forceClusterRefresh ? '/api/cluster?refresh=true' : '/api/cluster';
       const results=await Promise.allSettled([api(clusterPath),api('/api/jobs?limit=1000'),api('/api/assets?limit=100'),api('/api/cluster/nodes'),api('/api/storage/assets-summary')]);
@@ -567,6 +593,7 @@
       if(state.page==='assets')void loadAssetsPage();
       $('#last-updated').textContent='更新于 '+new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
       if(state.page==='cluster')void loadClusterHistory();
+      if(forceClusterRefresh)pollClusterRefresh(previousClusterSample,currentClusterRefreshToken);
       if(errors.length)toast(errors.join(' · '),true);
     } catch (error) { toast(error.message,true); }
     finally { state.busy=false; }

@@ -147,8 +147,10 @@ def create_app(config_path=None, queue=None):
         try:
             nodes = cluster_status(config, password=ssh_password)
             reservations = job_queue.reservations_by_node()
+            sampled_at = time.time()
             for node_id, node in nodes.items():
                 node["reserved_gpu_indices"] = reservations.get(node_id, [])
+                node["telemetry_sampled_at"] = sampled_at
             cluster_cache = nodes
             cluster_cache_updated_at = time.monotonic()
         finally:
@@ -164,9 +166,6 @@ def create_app(config_path=None, queue=None):
             for node_id, node in config.get("nodes", {}).items()
             if node.get("enabled", True)
         }
-
-    if any(node.get("enabled", True) for node in config.get("nodes", {}).values()):
-        threading.Thread(target=refresh_cluster_cache, daemon=True).start()
 
     dashboard = Path(__file__).with_name("dashboard")
     app.mount("/dashboard", StaticFiles(directory=dashboard), name="dashboard")
