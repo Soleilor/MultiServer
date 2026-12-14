@@ -16,7 +16,9 @@ The Dashboard job-list routes now read SQLite without performing remote reconcil
 
 The archive failover implementation is deployed in code, but the private node 45 configuration currently has only the primary `storage.root` and no `fallbacks`. Publication failover to the node 37 archive is therefore not enabled. The existing archive root and asset locations remain unchanged.
 
-The API health endpoint returned `ok`. Live OpenAPI shows `source_inputs` as a union of an absolute string path or a structured object with required `path` and optional `name` and `node_id`. The Dashboard serves the path-only example. API, scheduler, Mihomo and MLflow tmux sessions are present. The API was restarted for the schema-only follow-up while the scheduler session remained running.
+## Previous deployment notes before 319e93a
+
+The API health endpoint returned `ok`. Live OpenAPI showed `source_inputs` as a union of an absolute string path or a structured object with required `path` and optional `name` and `node_id`. The Dashboard served the path-only example. API, scheduler, Mihomo and MLflow tmux sessions were present. The API was restarted for the schema-only follow-up while the scheduler session remained running.
 
 At 17:50 CST, four jobs were queued and two were running. Their source-input cleanup markers are pending until those tasks terminate. No terminal source-input cleanup was pending. Node 45 had about 182.7 GB free on `/home`, which contains the canonical artifact root. A read-only `df` check on node 37 reported about 1.0 TB free on `/home`. MultiServer does not yet fail over new artifact publication to node 37 or resolve existing asset paths across multiple archive roots. The scheduler recovery changed the former one-hour cleanup wait to a configurable 60-second timeout and launches feasible queued work before terminal reconciliation. Two older source-cache cleanup records still show SSH timeouts to node 43 after 60 seconds. Their cache removal is unverified. They no longer block scheduling.
 
