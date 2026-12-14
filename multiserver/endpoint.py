@@ -1504,8 +1504,9 @@ def cleanup_source_cache(data):
                 continue
             if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
                 raise ValueError("Job input cache contains a special file")
-            if stat.S_ISREG(info.st_mode):
-                _ensure_cache_file_closed(child)
+            # This job-specific cache is removed only before launch or after the
+            # scheduler confirms a terminal state. Avoid spawning one handle
+            # inspection process per file for large staged inputs.
     shutil.rmtree(str(target))
     return {"deleted": True, "path": str(target)}
 
