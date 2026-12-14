@@ -1,17 +1,50 @@
 {
   "nodes": {
-    "storage": {"ssh_host": "lab-storage", "audit_paths": ["/srv/research"]},
+    "storage": {
+      "ssh_host": "lab-storage",
+      "audit_paths": [
+        "/srv/research"
+      ]
+    },
     "worker-a": {
       "ssh_host": "lab-worker-a",
-      "audit_paths": ["/srv/scratch"],
-      "usage_paths": ["/srv/scratch/experiments"]
+      "audit_paths": [
+        "/srv/scratch"
+      ],
+      "usage_paths": [
+        "/srv/scratch/experiments"
+      ],
+      "managed_temporary_roots": [
+        "/srv/scratch/tmp"
+      ],
+      "environments": {
+        "frb-py310-cuda12": [
+          "conda",
+          "run",
+          "--no-capture-output",
+          "-n",
+          "frb-py310-cuda12"
+        ]
+      }
     }
   },
-  "storage": {"ssh_host": "lab-storage", "root": "/srv/research/multiserver"},
+  "storage": {
+    "ssh_host": "lab-storage",
+    "root": "/srv/research/multiserver"
+  },
   "assets": {
     "dataset-v1": {
       "path": "/srv/research/assets/dataset-v1.tar",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
     }
+  },
+  "mlflow": {
+    "tracking_uri": "http://researchhub-master.example:5000",
+    "experiment_name": "ResearchHub",
+    "timeout_seconds": 10,
+    "use_system_proxy": false
+  },
+  "scheduler": {
+    "max_shared_gpu_utilization_percent": 50
   }
 }

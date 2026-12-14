@@ -1,12 +1,12 @@
 name: frb-evaluation
 working_directory: /home/liq/Code/FRB信号检测
+required_environment: frb-py310-cuda12
 command: [python, evaluate.py, --learning-rate, "${learning_rate}", --seed, "${seed}"]
 env:
   OMP_NUM_THREADS: "4"
 resources:
   gpu_type: A100
   gpu_count: 1
-  min_gpu_memory_mib: 16000
   cpu_count: 4
   ram_mib: 16000
   scratch_gib: 20

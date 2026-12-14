@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 
 
 JOB_ID = re.compile(r"wj[0-9]+\Z")
@@ -25,6 +26,7 @@ class WeftBackend:
         self.cache_home = Path(settings.get("cache_home", profile_root / "cache")).expanduser()
         self.wrapper_dir = Path(settings.get("ssh_wrapper_dir", "~/.local/share/multiserver/weft-bin")).expanduser()
         self.password = password
+        self.home = Path(settings["home"]).expanduser() if settings.get("home") else None
         self.sshpass = settings.get("sshpass_bin") or os.environ.get("MULTISERVER_SSHPASS_BIN")
         self.runner = runner
 
@@ -32,6 +34,8 @@ class WeftBackend:
         environment = os.environ.copy()
         environment["XDG_CONFIG_HOME"] = str(self.config_home)
         environment["XDG_STATE_HOME"] = str(self.state_home)
+        if self.home is not None:
+            environment["HOME"] = str(self.home)
         environment["XDG_CACHE_HOME"] = str(self.cache_home)
         if self.password:
             if not self.sshpass or not Path(self.sshpass).is_file():
@@ -72,11 +76,10 @@ class WeftBackend:
         resources = spec.get("resources", {})
         if resources.get("gpu_count", 0) > 0:
             arguments.extend(("--gpus", str(resources["gpu_count"])))
+            # Weft defaults to a memory floor, so explicitly disable it.
+            arguments.extend(("--gpu-mem", "0"))
         if resources.get("gpu_type"):
             arguments.extend(("--gpu", str(resources["gpu_type"])))
-        if resources.get("min_gpu_memory_mib"):
-            gpu_memory_gib = (int(resources["min_gpu_memory_mib"]) + 1023) // 1024
-            arguments.extend(("--gpu-mem", str(gpu_memory_gib)))
         if gpu_indices:
             selected_devices = ",".join(str(index) for index in gpu_indices)
             arguments.extend(("--env", "CUDA_VISIBLE_DEVICES=" + selected_devices))
@@ -109,8 +112,10 @@ class WeftBackend:
             receipt = json.loads(self._call(arguments, secret_environment))
         except json.JSONDecodeError as exc:
             raise RuntimeError("Weft returned an invalid JSON submission receipt") from exc
-        if receipt.get("api_version") != "weft.run.receipt.v1" or not receipt.get("accepted_immediately"):
-            raise RuntimeError("Weft did not immediately accept the job")
+        if receipt.get("api_version") != "weft.run.receipt.v1":
+            raise RuntimeError("Weft returned an unsupported submission receipt")
+        if receipt.get("placement_decision") == "not_accepted" or receipt.get("rejection"):
+            raise RuntimeError("Weft rejected the job: " + str(receipt.get("rejection")))
         remote_job_id = receipt.get("job_id")
         if not isinstance(remote_job_id, str) or not JOB_ID.fullmatch(remote_job_id):
             raise RuntimeError("Weft returned an invalid job ID")
@@ -129,6 +134,80 @@ class WeftBackend:
         if not isinstance(value, dict) or value.get("job_id") != remote_job_id:
             raise RuntimeError("Weft status response does not match the requested job")
         return value
+
+    def cleanup_preview(self, host, retention_days):
+        if not isinstance(retention_days, int) or isinstance(retention_days, bool) or retention_days < 1:
+            raise ValueError("Weft cleanup retention must be at least one day")
+        try:
+            manifest = json.loads(self._call([
+                "researchhub-cleanup", "preview", host,
+                "--older-than", str(retention_days),
+            ]))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("Weft returned an invalid cleanup preview") from exc
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("api_version") != "weft.researchhub.cleanup.v1"
+            or manifest.get("host") != host
+            or manifest.get("retention_days") != retention_days
+            or not isinstance(manifest.get("cutoff_unix"), int)
+            or not isinstance(manifest.get("candidates"), list)
+        ):
+            raise RuntimeError("Weft cleanup preview does not match the request")
+        for candidate in manifest["candidates"]:
+            if (
+                not isinstance(candidate, dict)
+                or candidate.get("host") != host
+                or candidate.get("kind") not in ("session", "log")
+            ):
+                raise RuntimeError("Weft cleanup preview contains an invalid candidate")
+        return manifest
+
+    def cleanup_apply(self, host, manifest):
+        if (
+            not isinstance(manifest, dict)
+            or manifest.get("api_version") != "weft.researchhub.cleanup.v1"
+            or manifest.get("host") != host
+            or not isinstance(manifest.get("candidates"), list)
+        ):
+            raise ValueError("Invalid Weft cleanup manifest")
+        manifest_directory = Path(self.settings.get(
+            "cleanup_manifest_dir", self.state_home / "cleanup-manifests",
+        )).expanduser()
+        manifest_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(manifest_directory, 0o700)
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", suffix=".json",
+                dir=str(manifest_directory), delete=False,
+            ) as stream:
+                temporary_path = Path(stream.name)
+                os.chmod(temporary_path, 0o600)
+                json.dump(manifest, stream, ensure_ascii=False, sort_keys=True)
+                stream.write("\n")
+            try:
+                response = json.loads(self._call([
+                    "researchhub-cleanup", "apply", host, str(temporary_path),
+                ]))
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("Weft returned an invalid cleanup receipt") from exc
+            if (
+                not isinstance(response, dict)
+                or response.get("api_version") != "weft.researchhub.cleanup.v1"
+                or response.get("host") != host
+                or not isinstance(response.get("results"), list)
+                or len(response["results"]) != len(manifest["candidates"])
+            ):
+                raise RuntimeError("Weft cleanup receipt does not match the request")
+            expected = manifest["candidates"]
+            returned = [item.get("candidate") for item in response["results"] if isinstance(item, dict)]
+            if len(returned) != len(expected) or any(candidate not in expected for candidate in returned):
+                raise RuntimeError("Weft cleanup receipt contains unexpected candidates")
+            return response
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
     def cancel(self, remote_job_id):
         self._validate_job_id(remote_job_id)

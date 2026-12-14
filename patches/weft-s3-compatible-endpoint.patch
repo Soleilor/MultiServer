@@ -195,12 +195,10 @@ diff --git a/internal/campaign/relaunch.go b/internal/campaign/relaunch.go
 index e6d68a3f..5feab2b8 100644
 --- a/internal/campaign/relaunch.go
 +++ b/internal/campaign/relaunch.go
-@@ -395,6 +395,10 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
+@@ -395,6 +395,8 @@ func RelaunchOrphanedJobs(cfg RelaunchConfig) (rr *RelaunchResult, rerr error) {
  			AccessKeyID:     cfg.R2Cfg.AccessKeyID,
  			SecretAccessKey: cfg.R2Cfg.SecretAccessKey,
  			Bucket:          cfg.R2Cfg.Bucket,
-+		Endpoint:        cfg.R2Cfg.Endpoint,
-+		Region:          cfg.R2Cfg.Region,
 +			Endpoint:        cfg.R2Cfg.Endpoint,
 +			Region:          cfg.R2Cfg.Region,
  		})
@@ -504,3 +502,47 @@ index 6cadd7e8..11625431 100644
  				})
  				if err != nil {
  					slog.Warn("R2 client init failed", "component", "tui", "error", err)
+diff --git a/internal/r2/client_test.go b/internal/r2/client_test.go
+index 992e3e7..55ef080 100644
+--- a/internal/r2/client_test.go
++++ b/internal/r2/client_test.go
+@@ -838,0 +839,39 @@ func (c *countingReadSeeker) Seek(offset int64, whence int) (int64, error) {
++
++func TestNewCustomEndpointConfiguresPathStyleAndRegion(t *testing.T) {
++	client, err := New(Config{
++		AccessKeyID:     "test-access-key",
++		SecretAccessKey: "test-secret-key",
++		Bucket:          "test-bucket",
++		Endpoint:        "http://127.0.0.1:9000/",
++	})
++	if err != nil {
++		t.Fatalf("New returned error: %v", err)
++	}
++	options := client.s3.Options()
++	if options.BaseEndpoint == nil || *options.BaseEndpoint != "http://127.0.0.1:9000" {
++		t.Fatalf("unexpected custom endpoint: %v", options.BaseEndpoint)
++	}
++	if !options.UsePathStyle {
++		t.Fatal("custom endpoint must use path-style bucket addressing")
++	}
++	if options.Region != "us-east-1" {
++		t.Fatalf("custom endpoint default region = %q, want us-east-1", options.Region)
++	}
++}
++
++func TestNewRejectsCustomEndpointWithCredentialsOrQuery(t *testing.T) {
++	for _, endpoint := range []string{
++		"https://user:secret@example.test",
++		"https://example.test?region=elsewhere",
++		"file:///tmp/store",
++	} {
++		if _, err := New(Config{
++			AccessKeyID:     "test-access-key",
++			SecretAccessKey: "test-secret-key",
++			Bucket:          "test-bucket",
++			Endpoint:        endpoint,
++		}); err == nil {
++			t.Errorf("New accepted invalid endpoint %q", endpoint)
++		}
++	}
++}

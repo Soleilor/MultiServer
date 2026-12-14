@@ -145,7 +145,9 @@ def ssh(source):
 @contextmanager
 def temporary_environment():
     """Honor configured SSH authentication, optionally with password from the environment."""
-    with tempfile.TemporaryDirectory(prefix='multiserver-ssh-') as directory:
+    temporary_root = Path.home() / '.local' / 'state' / 'multiserver' / 'tmp'
+    temporary_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='multiserver-ssh-', dir=temporary_root) as directory:
         env = dict(os.environ)
         if env.get('MULTISERVER_SSH_PASSWORD'):
             helper = Path(directory) / 'askpass'
@@ -316,7 +318,7 @@ def transfer(source, members, destination, env, staging):
     copied_bytes = 0
     problem = None
     request = packet(dict(action='copy', root=source['root'], rows=[row for _, row in members]))
-    with tempfile.TemporaryFile() as errors, tempfile.TemporaryFile() as control:
+    with tempfile.TemporaryFile(dir=staging) as errors, tempfile.TemporaryFile(dir=staging) as control:
         control.write(request)
         control.seek(0)
         with subprocess.Popen(ssh(source), stdin=control, stdout=subprocess.PIPE, stderr=errors, env=env) as proc:

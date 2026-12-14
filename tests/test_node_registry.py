@@ -29,9 +29,14 @@ class NodeRegistryTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_add_disable_enable_preserves_settings_and_tombstone(self):
-        self.registry.add("node-b", {
+        result = self.registry.add("node-b", {
             "ssh_host": "lab-b", "audit_paths": ["/srv/b"], "usage_paths": [],
+            "environments": {
+                "frb-py310-cuda12": ["conda", "run", "-n", "frb-py310-cuda12"],
+            },
         })
+        self.assertEqual(result["environments"], ["frb-py310-cuda12"])
+        self.assertEqual(self.registry.list()[1]["environments"], ["frb-py310-cuda12"])
         self.assertEqual(self.registry.disable("node-b"), {"node_id": "node-b", "enabled": False})
         self.assertEqual(self.registry.list()[1]["enabled"], False)
         self.registry.enable("node-b")
@@ -40,6 +45,47 @@ class NodeRegistryTests(unittest.TestCase):
         self.assertEqual(config["nodes"]["node-b"]["ssh_host"], "lab-b")
         self.assertTrue(config["nodes"]["node-b"].get("enabled", True))
         self.assertNotIn("enabled", config["nodes"]["node-b"])
+
+    def test_managed_temporary_roots_are_validated_and_persisted(self):
+        result = self.registry.add("node-b", {
+            "ssh_host": "lab-b", "audit_paths": ["/srv/b"],
+            "managed_temporary_roots": ["/tmp/multiserver"],
+        })
+        self.assertEqual(result["managed_temporary_roots"], ["/tmp/multiserver"])
+        self.assertEqual(self.registry.list()[1]["managed_temporary_roots"], ["/tmp/multiserver"])
+        with self.assertRaisesRegex(ValueError, "managed_temporary_roots"):
+            self.registry.add("node-c", {
+                "ssh_host": "lab-c", "audit_paths": ["/srv/c"],
+                "managed_temporary_roots": ["relative/path"],
+            })
+
+    def test_runtime_environment_commands_are_validated(self):
+        with self.assertRaisesRegex(ValueError, "valid environment IDs"):
+            self.registry.add("node-b", {
+                "ssh_host": "lab-b", "audit_paths": ["/srv/b"],
+                "environments": {"python cuda": ["conda", "run"]},
+            })
+        with self.assertRaisesRegex(ValueError, "string-array command prefix"):
+            self.registry.add("node-b", {
+                "ssh_host": "lab-b", "audit_paths": ["/srv/b"],
+                "environments": {"frb-py310": []},
+            })
+
+    def test_node_password_environment_reference_is_validated_and_persisted(self):
+        result = self.registry.add("node-b", {
+            "ssh_host": "lab-b", "audit_paths": ["/srv/b"],
+            "ssh_password_env": "MULTISERVER_SSH_PASSWORD_B",
+        })
+        self.assertEqual(result["ssh_password_env"], "MULTISERVER_SSH_PASSWORD_B")
+        self.assertEqual(
+            json.loads(self.config_path.read_text())["nodes"]["node-b"]["ssh_password_env"],
+            "MULTISERVER_SSH_PASSWORD_B",
+        )
+        with self.assertRaisesRegex(ValueError, "ssh_password_env"):
+            self.registry.add("node-c", {
+                "ssh_host": "lab-c", "audit_paths": ["/srv/c"],
+                "ssh_password_env": "not a variable",
+            })
 
     def test_duplicate_node_requires_explicit_reactivation(self):
         with self.assertRaisesRegex(ValueError, "already exists"):
@@ -83,6 +129,39 @@ class NodeRegistryTests(unittest.TestCase):
             status = cluster_status(config)
         self.assertEqual(set(status), {"node-a"})
         self.assertEqual(endpoint.call_count, 1)
+
+    def test_cluster_status_checks_all_nodes_concurrently_with_bounded_timeout(self):
+        config = {"nodes": {
+            "node-{}".format(index): {
+                "ssh_host": "lab-{}".format(index), "audit_paths": ["/srv/{}".format(index)],
+            }
+            for index in range(7)
+        }, "scheduler": {"node_health_timeout_seconds": 3}}
+        import threading
+        barrier = threading.Barrier(7)
+
+        def inspect(host, operation, **data):
+            self.assertEqual(operation, "telemetry")
+            self.assertEqual(data["timeout"], 3)
+            barrier.wait(timeout=2)
+            return {"hostname": host}
+
+        with patch("multiserver.cli.call_endpoint", side_effect=inspect):
+            status = cluster_status(config)
+        self.assertEqual(len(status), 7)
+        self.assertTrue(all(node["status"] == "online" for node in status.values()))
+
+    def test_cluster_status_uses_node_password_environment_reference(self):
+        config = {"nodes": {
+            "bed0": {
+                "ssh_host": "bed0", "audit_paths": ["/mnt/yanglab-public/zyz/frb"],
+                "ssh_password_env": "BED0_PASSWORD",
+            },
+        }}
+        with patch.dict("os.environ", {"BED0_PASSWORD": "private-password"}):
+            with patch("multiserver.cli.call_endpoint", return_value={"hostname": "bed0"}) as endpoint:
+                cluster_status(config)
+        self.assertEqual(endpoint.call_args.kwargs["password"], "private-password")
 
     def test_scheduler_logs_node_registry_changes(self):
         self.config_path.write_text(json.dumps({
@@ -128,9 +207,15 @@ class NodeRegistryTests(unittest.TestCase):
         with patch("sys.argv", [
             "multiserver", "--config", str(self.config_path), "cluster", "add", "node-b",
             "--ssh-host", "lab-b", "--audit-path", "/srv/b",
+            "--environment-launcher",
+            'frb-py310-cuda12=["conda","run","-n","frb-py310-cuda12"]',
         ]), redirect_stdout(output):
             self.assertEqual(main(), 0)
         self.assertEqual(json.loads(output.getvalue())[0]["node_id"], "node-a")
+        self.assertEqual(
+            json.loads(self.config_path.read_text())["nodes"]["node-b"]["environments"],
+            {"frb-py310-cuda12": ["conda", "run", "-n", "frb-py310-cuda12"]},
+        )
         output = StringIO()
         with patch("sys.argv", ["multiserver", "--config", str(self.config_path), "cluster", "remove", "node-b"]), redirect_stdout(output):
             self.assertEqual(main(), 0)

@@ -1,19 +1,76 @@
 import unittest
 
 from multiserver.jobs import JobQueue
-from multiserver.sweeps import expand_parameter_sweep
+from multiserver.sweeps import expand_parameter_sweep, sweep_status
+from multiserver.assets import AssetRegistry
+import tempfile
+from pathlib import Path
 
 
 class ParameterSweepTests(unittest.TestCase):
+    def test_sweep_status_counts_jobs_and_compares_successful_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "queue.sqlite3"
+            queue = JobQueue(database)
+            sweep_id, specifications = expand_parameter_sweep({
+                "name": "status-check", "command": ["true"],
+                "working_directory": "/tmp", "parameters": {"seed": [1, 2, 3]},
+            })
+            jobs = queue.submit_many(specifications)
+            with queue._connect() as connection:
+                connection.execute("UPDATE jobs SET state='succeeded' WHERE job_id=?", (jobs[0]["job_id"],))
+                connection.execute("UPDATE jobs SET state='succeeded' WHERE job_id=?", (jobs[1]["job_id"],))
+                connection.execute("UPDATE jobs SET state='failed' WHERE job_id=?", (jobs[2]["job_id"],))
+            result = sweep_status(sweep_id, {}, queue, AssetRegistry(database))
+            self.assertEqual(result["job_count"], 3)
+            self.assertEqual(result["state_counts"], {
+                "queued": 0, "running": 0, "succeeded": 2, "failed": 1, "cancelled": 0,
+            })
+            self.assertEqual(len(result["comparison"]["experiments"]), 2)
+            with self.assertRaisesRegex(ValueError, "Unknown sweep ID"):
+                sweep_status("missing", {}, queue, AssetRegistry(database))
+
+    def test_sweep_comparison_waits_until_all_declared_outputs_are_archived(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "queue.sqlite3"
+            queue = JobQueue(database)
+            sweep_id, specifications = expand_parameter_sweep({
+                "name": "archive-gate", "command": ["true"],
+                "working_directory": "/tmp", "outputs": ["metrics.json"],
+                "parameters": {"seed": [1, 2]},
+            })
+            jobs = queue.submit_many(specifications)
+            with queue._connect() as connection:
+                connection.execute(
+                    "UPDATE jobs SET state='succeeded',artifact_archive_status='uploaded' WHERE job_id=?",
+                    (jobs[0]["job_id"],),
+                )
+                connection.execute(
+                    "UPDATE jobs SET state='succeeded',artifact_archive_status='failed' WHERE job_id=?",
+                    (jobs[1]["job_id"],),
+                )
+            assets = AssetRegistry(database)
+            self.assertIsNone(sweep_status(sweep_id, {}, queue, assets)["comparison"])
+            with queue._connect() as connection:
+                connection.execute(
+                    "UPDATE jobs SET artifact_archive_status='uploaded' WHERE job_id=?",
+                    (jobs[1]["job_id"],),
+                )
+            self.assertEqual(
+                len(sweep_status(sweep_id, {}, queue, assets)["comparison"]["experiments"]), 2,
+            )
+
     def test_expands_cartesian_grid_with_provenance_and_safe_argv(self):
         sweep_id, jobs = expand_parameter_sweep({
             "name": "trial",
+            "priority": 8,
             "working_directory": "/tmp/project",
             "command": ["python", "train.py", "--lr", "${lr}", "--seed", "${seed}"],
             "env": {"RUN_SEED": "${seed}"},
             "parameters": {"lr": [0.1, 0.01], "seed": [1, 2]},
         })
         self.assertEqual(len(jobs), 4)
+        self.assertEqual({job["priority"] for job in jobs}, {8})
         self.assertEqual({job["sweep_id"] for job in jobs}, {sweep_id})
         self.assertEqual([job["sweep_index"] for job in jobs], [1, 2, 3, 4])
         self.assertEqual(jobs[0]["command"], ["python", "train.py", "--lr", "0.1", "--seed", "1"])

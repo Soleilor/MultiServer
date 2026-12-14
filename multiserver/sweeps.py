@@ -83,3 +83,32 @@ def _render(value, parameters):
     if "${" in rendered:
         raise ValueError("Sweep placeholders must use ${parameter_name} syntax")
     return rendered
+
+
+def sweep_status(sweep_id, config, queue, assets, password=None):
+    if not isinstance(sweep_id, str) or not sweep_id.strip():
+        raise ValueError("sweep_id must be a non-empty string")
+    jobs = queue.list(sweep_id=sweep_id, limit=MAX_SWEEP_JOBS)
+    if not jobs:
+        raise ValueError("Unknown sweep ID: " + sweep_id)
+    counts = {state: 0 for state in ("queued", "running", "succeeded", "failed", "cancelled")}
+    for job in jobs:
+        counts[job["state"]] += 1
+    comparable = [
+        job for job in jobs
+        if job["state"] == "succeeded"
+        and (not job["spec"].get("outputs") or job.get("artifact_archive_status") == "uploaded")
+    ]
+    comparison = None
+    if len(comparable) >= 2:
+        from .experiments import compare_experiments
+        comparison = compare_experiments(
+            [job["job_id"] for job in comparable], config, queue, assets, password=password,
+        )
+    return {
+        "sweep_id": sweep_id,
+        "job_count": len(jobs),
+        "state_counts": counts,
+        "jobs": jobs,
+        "comparison": comparison,
+    }

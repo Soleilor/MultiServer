@@ -1,0 +1,197 @@
+diff --git a/cmd/cleanup.go b/cmd/cleanup.go
+index dccb1914..78b83c38 100644
+--- a/cmd/cleanup.go
++++ b/cmd/cleanup.go
+@@ -324,12 +324,10 @@ func cleanupFinishedSessions(host string) (int, error) {
+ 	}
+ 	defer database.Close()
+ 
+-	// Get list of sessions
+ 	sessions, err := ssh.TmuxListSessions(host)
+ 	if err != nil {
+ 		return 0, err
+ 	}
+-
+ 	if len(sessions) == 0 {
+ 		fmt.Println("No sessions found")
+ 		return 0, nil
+@@ -337,41 +335,41 @@ func cleanupFinishedSessions(host string) (int, error) {
+ 
+ 	var cleaned int
+ 	for _, sessionName := range sessions {
+-		// Try to get job info from database
+ 		var job *db.Job
+ 		if strings.HasPrefix(sessionName, "rj-") {
+-			if jobID, err := strconv.ParseInt(sessionName[3:], 10, 64); err == nil {
++			if jobID, parseErr := strconv.ParseInt(sessionName[3:], 10, 64); parseErr == nil {
+ 				job, err = db.GetJobByID(database, jobID)
+ 				if err != nil {
+ 					return 0, fmt.Errorf("get job %s: %w", ids.FormatJobID(jobID), err)
+ 				}
+ 			}
+ 		} else {
+-			var err error
+ 			job, err = db.GetJob(database, host, sessionName)
+ 			if err != nil {
+ 				return 0, fmt.Errorf("get job %s: %w", sessionName, err)
+ 			}
+ 		}
+ 
+-		// Determine status file path
+-		var statusFile string
+-		if job != nil {
+-			statusFile = session.JobStatusFile(job.ID, job.StartTime, job.SessionName)
+-		} else if !strings.HasPrefix(sessionName, "rj-") {
+-			// Legacy session without job record
+-			statusFile = session.LegacyStatusFile(sessionName)
+-		}
+-
+-		var statusContent string
+-		if statusFile != "" {
+-			var err error
+-			statusContent, err = ssh.ReadRemoteFile(host, statusFile)
+-			if err != nil {
+-				return 0, fmt.Errorf("read status file %s:%s: %w", host, statusFile, err)
++		if job == nil {
++			if cleanupDryRun {
++				fmt.Printf("  Keeping untracked session: %s\n", sessionName)
+ 			}
++			continue
+ 		}
+ 
++		statusFile := session.JobStatusFile(job.ID, job.StartTime, job.SessionName)
++		statusContent, err := ssh.ReadRemoteFile(host, statusFile)
++		if err != nil {
++			return 0, fmt.Errorf("read status file %s:%s: %w", host, statusFile, err)
++		}
++		paneCommand, err := ssh.GetTmuxPaneCurrentCommand(host, sessionName)
++		if err != nil {
++			return 0, fmt.Errorf("get pane command %s: %w", sessionName, err)
++		}
++		paneDead, err := ssh.GetTmuxPaneDead(host, sessionName)
++		if err != nil {
++			return 0, fmt.Errorf("get pane state %s: %w", sessionName, err)
++		}
+ 		panePID, err := ssh.GetTmuxPanePID(host, sessionName)
+ 		if err != nil {
+ 			return 0, fmt.Errorf("get tmux pane pid %s: %w", sessionName, err)
+@@ -381,29 +379,48 @@ func cleanupFinishedSessions(host string) (int, error) {
+ 			return 0, fmt.Errorf("check child processes %s: %w", sessionName, err)
+ 		}
+ 
+-		if statusContent != "" || !hasChildren {
+-			// Session has finished
++		if isFinishedSession(true, statusContent, paneCommand, paneDead, hasChildren) {
+ 			if cleanupDryRun {
+-				fmt.Printf("  Would kill session: %s\n", sessionName)
++				fmt.Printf("  Would kill finished session: %s\n", sessionName)
+ 			} else {
+-				fmt.Printf("  Killing session: %s\n", sessionName)
++				fmt.Printf("  Killing finished session: %s\n", sessionName)
+ 				if err := ssh.TmuxKillSession(host, sessionName); err != nil {
+ 					return 0, fmt.Errorf("kill session %s: %w", sessionName, err)
+ 				}
+ 			}
+ 			cleaned++
++		} else if cleanupDryRun {
++			fmt.Printf("  Keeping active session: %s (%s)\n", sessionName, paneCommand)
+ 		}
+ 	}
+ 
+ 	if cleaned == 0 {
+-		fmt.Println("No finished sessions to clean")
++		fmt.Println("No finished job sessions to clean")
+ 	} else {
+ 		fmt.Printf("Cleaned %d session(s)\n", cleaned)
+ 	}
+-
+ 	return cleaned, nil
+ }
+ 
++func isFinishedSession(jobKnown bool, statusContent, paneCommand string, paneDead, hasChildren bool) bool {
++	if !jobKnown || hasChildren {
++		return false
++	}
++	if paneDead {
++		return true
++	}
++	return statusContent != "" && isInteractiveShell(paneCommand)
++}
++
++func isInteractiveShell(command string) bool {
++	switch strings.ToLower(path.Base(strings.TrimSpace(command))) {
++	case "bash", "csh", "dash", "fish", "ksh", "mksh", "sh", "tcsh", "zsh":
++		return true
++	default:
++		return false
++	}
++}
++
+ func cleanupOldLogs(host string) (int, error) {
+ 	fmt.Printf("Checking for old log files on %s (older than %d days)...\n", host, cleanupOlderThan)
+ 
+diff --git a/cmd/cleanup_test.go b/cmd/cleanup_test.go
+index eb9700a6..b531dc76 100644
+--- a/cmd/cleanup_test.go
++++ b/cmd/cleanup_test.go
+@@ -73,3 +73,34 @@ func TestCleanupProviderInstanceNeedsDelete(t *testing.T) {
+ 		}
+ 	}
+ }
++
++
++func TestIsFinishedSession(t *testing.T) {
++	tests := []struct {
++		name          string
++		jobKnown      bool
++		statusContent string
++		paneCommand   string
++		paneDead      bool
++		hasChildren   bool
++		want          bool
++	}{
++		{name: "untracked service is protected", paneCommand: "garage", want: false},
++		{name: "live service process is protected", jobKnown: true, paneCommand: "garage", want: false},
++		{name: "live worker process is protected", jobKnown: true, paneCommand: "weft-agent", want: false},
++		{name: "dead tracked pane is finished", jobKnown: true, paneCommand: "python3", paneDead: true, want: true},
++		{name: "pane with live child stays active", jobKnown: true, paneCommand: "python3", paneDead: true, hasChildren: true, want: false},
++		{name: "finished tracked shell is finished", jobKnown: true, statusContent: "completed", paneCommand: "bash", want: true},
++		{name: "shell with child process stays active", jobKnown: true, statusContent: "completed", paneCommand: "bash", hasChildren: true, want: false},
++		{name: "active shell without terminal status stays active", jobKnown: true, paneCommand: "bash", want: false},
++		{name: "status text alone does not finish a service", jobKnown: true, statusContent: "stale", paneCommand: "garage", want: false},
++	}
++	for _, test := range tests {
++		t.Run(test.name, func(t *testing.T) {
++			got := isFinishedSession(test.jobKnown, test.statusContent, test.paneCommand, test.paneDead, test.hasChildren)
++			if got != test.want {
++				t.Errorf("isFinishedSession() = %t, want %t", got, test.want)
++			}
++		})
++	}
++}
+diff --git a/internal/ssh/ssh.go b/internal/ssh/ssh.go
+index 84cfda4e..80951785 100644
+--- a/internal/ssh/ssh.go
++++ b/internal/ssh/ssh.go
+@@ -619,6 +619,21 @@ func RemoteFileExistsWithTimeout(host, path string, timeout time.Duration) (bool
+ 	return strings.TrimSpace(stdout) == "EXISTS", nil
+ }
+ 
++// GetTmuxPaneCurrentCommand gets the foreground command in a tmux pane.
++func GetTmuxPaneCurrentCommand(host, sessionName string) (string, error) {
++	stdout, _, err := Run(host, TmuxCommand(fmt.Sprintf("list-panes -t '%s' -F '#{pane_current_command}' 2>/dev/null", sessionName))+" | head -1")
++	return strings.TrimSpace(stdout), err
++}
++
++// GetTmuxPaneDead reports whether the process running in a pane has exited.
++func GetTmuxPaneDead(host, sessionName string) (bool, error) {
++	stdout, _, err := Run(host, TmuxCommand(fmt.Sprintf("list-panes -t '%s' -F '#{pane_dead}' 2>/dev/null", sessionName))+" | head -1")
++	if err != nil {
++		return false, err
++	}
++	return strings.TrimSpace(stdout) == "1", nil
++}
++
+ // GetTmuxPanePID gets the PID of the process running in a tmux pane
+ func GetTmuxPanePID(host, sessionName string) (string, error) {
+ 	stdout, _, err := Run(host, TmuxCommand(fmt.Sprintf("list-panes -t '%s' -F '#{pane_pid}' 2>/dev/null", sessionName))+" | head -1")

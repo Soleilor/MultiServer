@@ -52,10 +52,109 @@ class WeftBackendTests(unittest.TestCase):
         self.assertIn("asset:researchhub/model-v1", args)
         self.assertIn("checkpoints/model.pt", args)
         self.assertIn("A100", args)
-        self.assertIn("80", args)
+        self.assertIn("--gpu-mem", args)
+        self.assertEqual(args[args.index("--gpu-mem") + 1], "0")
         self.assertIn("MODEL_TOKEN=env:MODEL_TOKEN", args)
         self.assertNotIn("hidden-value", args)
         self.assertEqual(captured["environment"]["MODEL_TOKEN"], "hidden-value")
+
+    def test_gpu_request_disables_weft_default_memory_floor_even_if_spec_has_estimate(self):
+        captured = {}
+
+        def runner(arguments, **kwargs):
+            captured["arguments"] = arguments
+            return type("Result", (), {
+                "returncode": 0,
+                "stdout": json.dumps({
+                    "api_version": "weft.run.receipt.v1",
+                    "job_id": "wj44",
+                    "accepted_immediately": True,
+                }),
+                "stderr": "",
+            })()
+
+        with tempfile.TemporaryDirectory() as directory:
+            backend = WeftBackend({"weft": {}}, runner=runner)
+            backend.submit({
+                "command": ["python3", "train.py"],
+                "working_directory": directory,
+                "resources": {"gpu_count": 1},
+            }, "node37", "researchhub-job-3", gpu_indices=[0])
+
+        self.assertIn("--gpu-mem", captured["arguments"])
+        index = captured["arguments"].index("--gpu-mem")
+        self.assertEqual(captured["arguments"][index + 1], "0")
+
+    def test_submit_accepts_a_durable_queued_receipt(self):
+        def runner(arguments, **kwargs):
+            return type("Result", (), {
+                "returncode": 0,
+                "stdout": json.dumps({
+                    "api_version": "weft.run.receipt.v1",
+                    "job_id": "wj43",
+                    "placement_decision": "queued",
+                    "accepted_immediately": False,
+                }),
+                "stderr": "",
+            })()
+
+        backend = WeftBackend({"weft": {}}, runner=runner)
+        result = backend.submit(
+            {"command": ["true"], "working_directory": "/tmp"},
+            "node37", "researchhub-job-2",
+        )
+        self.assertEqual(result["job_id"], "wj43")
+
+    def test_cleanup_preview_requires_matching_host_and_retention(self):
+        candidate = {"kind": "log", "host": "node37", "path": "/tmp/tmux-a.20261201.log"}
+
+        def runner(arguments, **kwargs):
+            self.assertEqual(arguments[1:4], ["researchhub-cleanup", "preview", "node37"])
+            return type("Result", (), {
+                "returncode": 0,
+                "stdout": json.dumps({
+                    "api_version": "weft.researchhub.cleanup.v1", "host": "node37",
+                    "retention_days": 30, "cutoff_unix": 100,
+                    "candidates": [candidate],
+                }),
+                "stderr": "",
+            })()
+
+        manifest = WeftBackend({"weft": {}}, runner=runner).cleanup_preview("node37", 30)
+        self.assertEqual(manifest["candidates"], [candidate])
+
+    def test_cleanup_apply_uses_private_temporary_manifest_and_checks_receipt(self):
+        candidate = {"kind": "log", "host": "node37", "path": "/tmp/tmux-a.20261201.log"}
+        manifest = {
+            "api_version": "weft.researchhub.cleanup.v1", "host": "node37",
+            "retention_days": 30, "cutoff_unix": 100, "candidates": [candidate],
+        }
+        captured = {}
+
+        def runner(arguments, **kwargs):
+            manifest_path = Path(arguments[-1])
+            captured["mode"] = manifest_path.stat().st_mode & 0o777
+            captured["manifest"] = json.loads(manifest_path.read_text())
+            captured["path"] = manifest_path
+            return type("Result", (), {
+                "returncode": 0,
+                "stdout": json.dumps({
+                    "api_version": "weft.researchhub.cleanup.v1", "host": "node37",
+                    "results": [{"candidate": candidate, "deleted": True}],
+                }),
+                "stderr": "",
+            })()
+
+        with tempfile.TemporaryDirectory() as directory:
+            backend = WeftBackend({"weft": {
+                "state_home": directory, "binary": "/opt/weft",
+            }}, runner=runner)
+            response = backend.cleanup_apply("node37", manifest)
+            self.assertFalse(captured["path"].exists())
+
+        self.assertEqual(captured["mode"], 0o600)
+        self.assertEqual(captured["manifest"], manifest)
+        self.assertTrue(response["results"][0]["deleted"])
 
     def test_status_requires_matching_versioned_job_record(self):
         def runner(arguments, **kwargs):
@@ -69,6 +168,11 @@ class WeftBackendTests(unittest.TestCase):
         self.assertEqual(backend.status("wj8")["status"], "running")
         with self.assertRaises(ValueError):
             backend.status("../../etc/passwd")
+
+    def test_configured_home_is_passed_to_weft_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backend = WeftBackend({"weft": {"home": directory}})
+            self.assertEqual(backend._environment()["HOME"], directory)
 
     def test_password_mode_requires_installed_wrappers(self):
         with tempfile.TemporaryDirectory() as directory:

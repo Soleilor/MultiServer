@@ -5,7 +5,7 @@ import errno
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import signal
 import shutil
@@ -129,6 +129,76 @@ def _write_json(path, data):
     os.replace(str(temporary), str(path))
 
 
+def _gitlinks(repository_root, revision):
+    try:
+        output = subprocess.check_output(
+            ["git", "-C", str(repository_root), "ls-tree", "-rz", "--full-tree", revision],
+            stderr=subprocess.DEVNULL, timeout=30,
+        )
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("Could not read the pinned Git tree") from exc
+    links = []
+    for record in output.split(b"\0"):
+        if not record:
+            continue
+        metadata, raw_path = record.split(b"\t", 1)
+        mode, kind, object_id = metadata.split(b" ", 2)
+        if mode != b"160000" or kind != b"commit":
+            continue
+        relative = PurePosixPath(os.fsdecode(raw_path))
+        if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+            raise ValueError("Git tree contains an unsafe submodule path")
+        links.append((relative, object_id.decode("ascii").lower()))
+    return links
+
+
+def _collect_git_submodules(repository_root, revision, relative_root=PurePosixPath("."), depth=0):
+    if depth > 32:
+        raise ValueError("Git submodule nesting exceeds the supported depth")
+    components = []
+    for relative, pinned_revision in _gitlinks(repository_root, revision):
+        checkout = repository_root.joinpath(*relative.parts)
+        cursor = repository_root
+        for part in relative.parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise ValueError("Git submodule checkout contains a symlink path")
+        try:
+            checkout_root = checkout.resolve(strict=True)
+            if not checkout_root.is_dir():
+                raise ValueError("not a directory")
+            top_level = Path(subprocess.check_output(
+                ["git", "-C", str(checkout_root), "rev-parse", "--show-toplevel"],
+                universal_newlines=True, stderr=subprocess.DEVNULL, timeout=15,
+            ).strip()).resolve(strict=True)
+            head = subprocess.check_output(
+                ["git", "-C", str(checkout_root), "rev-parse", "--verify", "HEAD^{commit}"],
+                universal_newlines=True, stderr=subprocess.DEVNULL, timeout=15,
+            ).strip().lower()
+            changes = subprocess.check_output(
+                ["git", "-C", str(checkout_root), "status", "--porcelain", "--untracked-files=normal"],
+                universal_newlines=True, stderr=subprocess.DEVNULL, timeout=30,
+            )
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError) as exc:
+            raise ValueError("Git submodule is missing or unavailable: " + relative.as_posix()) from exc
+        if top_level != checkout_root:
+            raise ValueError("Git submodule path is not an independent checkout: " + relative.as_posix())
+        if head != pinned_revision:
+            raise ValueError("Git submodule checkout does not match its pinned commit: " + relative.as_posix())
+        if changes:
+            raise ValueError("Git submodule has uncommitted or untracked changes: " + relative.as_posix())
+        snapshot_path = relative if relative_root == PurePosixPath(".") else relative_root / relative
+        components.append({
+            "repository_root": str(checkout_root),
+            "relative_path": snapshot_path.as_posix(),
+            "revision": pinned_revision,
+        })
+        components.extend(_collect_git_submodules(
+            checkout_root, pinned_revision, snapshot_path, depth + 1,
+        ))
+    return components
+
+
 def verify_git_revision(data):
     working_directory = Path(data["working_directory"]).expanduser().resolve(strict=True)
     revision = data.get("git_revision")
@@ -148,10 +218,6 @@ def verify_git_revision(data):
             ["git", "-C", str(repository_root), "rev-parse", "--verify", revision + "^{commit}"],
             universal_newlines=True, stderr=subprocess.DEVNULL, timeout=15,
         ).strip().lower()
-        tree = subprocess.check_output(
-            ["git", "-C", str(repository_root), "ls-tree", "-r", requested],
-            universal_newlines=True, stderr=subprocess.DEVNULL, timeout=30,
-        )
         changes = subprocess.check_output(
             ["git", "-C", str(repository_root), "status", "--porcelain", "--untracked-files=normal"],
             universal_newlines=True, stderr=subprocess.DEVNULL, timeout=30,
@@ -165,26 +231,80 @@ def verify_git_revision(data):
         raise ValueError("working_directory is outside the Git repository") from exc
     if head != requested:
         raise ValueError("Git HEAD does not match git_revision")
+    submodules = _collect_git_submodules(repository_root, requested)
     if changes:
         raise ValueError("Git working tree has uncommitted or untracked changes")
+    components = [{
+        "repository_root": str(repository_root),
+        "relative_path": ".",
+        "revision": requested,
+    }, *submodules]
     return {
         "repository_root": str(repository_root),
         "working_directory": str(working_directory),
-        "revision": head,
+        "revision": requested,
         "clean": True,
-        "has_submodules": any(line.startswith("160000 commit ") for line in tree.splitlines()),
+        "has_submodules": bool(submodules),
+        "git_components": components,
     }
 
+def _parse_lfs_pointer(content):
+    try:
+        lines = content.decode("ascii").splitlines()
+    except UnicodeDecodeError as exc:
+        raise ValueError("Git LFS pointer is not valid ASCII") from exc
+    if len(lines) != 3 or lines[0] != _GIT_LFS_POINTER.decode("ascii"):
+        raise ValueError("Git LFS pointer format or extensions are unsupported")
+    object_match = re.fullmatch(r"oid sha256:([0-9a-f]{64})", lines[1])
+    size_match = re.fullmatch(r"size ([0-9]+)", lines[2])
+    if not object_match or not size_match:
+        raise ValueError("Git LFS pointer is malformed")
+    return {"sha256": object_match.group(1), "size_bytes": int(size_match.group(1))}
 
-def _extract_git_archive(repository_root, revision, destination):
+
+def _copy_lfs_payload(source_root, relative_path, destination, pointer, mode):
+    source_root = Path(source_root).resolve(strict=True)
+    source_path = source_root.joinpath(*relative_path.parts)
+    if source_path.is_symlink() or not source_path.is_file():
+        raise ValueError("Git LFS materialized payload is missing: " + relative_path.as_posix())
+    try:
+        source_path.resolve(strict=True).relative_to(source_root)
+    except ValueError as exc:
+        raise ValueError("Materialized Git LFS payload leaves its repository") from exc
+    checksum = hashlib.sha256()
+    size = 0
+    try:
+        with source_path.open("rb") as source, destination.open("xb") as output:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                checksum.update(chunk)
+                size += len(chunk)
+                output.write(chunk)
+        if size != pointer["size_bytes"] or checksum.hexdigest() != pointer["sha256"]:
+            raise ValueError("Git LFS payload failed size or SHA-256 verification: " + relative_path.as_posix())
+        destination.chmod(mode & 0o777)
+    except Exception:
+        try:
+            destination.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _extract_git_archive(repository_root, revision, destination, source_root=None):
+    repository_root = Path(repository_root).resolve(strict=True)
+    source_root = Path(source_root or repository_root).resolve(strict=True)
+    destination.mkdir(parents=True, exist_ok=True)
     process = subprocess.Popen(
-        ["git", "-C", str(repository_root), "archive", "--format=tar", revision],
+        ["git", "-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=cat",
+         "-c", "filter.lfs.required=false", "-C", str(repository_root),
+         "archive", "--format=tar", revision],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
+    lfs_files = []
     try:
         with tarfile.open(fileobj=process.stdout, mode="r|") as archive:
             for member in archive:
-                relative = Path(member.name)
+                relative = PurePosixPath(member.name)
                 if relative.is_absolute() or ".." in relative.parts or not relative.parts:
                     raise ValueError("Git archive contains an unsafe path")
                 target = destination.joinpath(*relative.parts)
@@ -215,18 +335,38 @@ def _extract_git_archive(repository_root, revision, destination):
                 source = archive.extractfile(member)
                 if source is None:
                     raise ValueError("Git archive contains an unreadable file")
-                with source, target.open("xb") as output:
+                with source:
                     first_chunk = source.read(128)
                     if first_chunk.startswith(_GIT_LFS_POINTER):
-                        raise ValueError("Git source snapshot does not yet support Git LFS files")
-                    output.write(first_chunk)
-                    shutil.copyfileobj(source, output, length=1024 * 1024)
-                target.chmod(member.mode & 0o777)
+                        pointer_content = first_chunk + source.read(2049 - len(first_chunk))
+                        if len(pointer_content) > 2048 or source.read(1):
+                            raise ValueError("Git LFS pointer is unexpectedly large")
+                        pointer = _parse_lfs_pointer(pointer_content)
+                        _copy_lfs_payload(source_root, relative, target, pointer, member.mode)
+                        lfs_files.append({
+                            "path": relative.as_posix(),
+                            "sha256": pointer["sha256"],
+                            "size_bytes": pointer["size_bytes"],
+                        })
+                    else:
+                        with target.open("xb") as output:
+                            output.write(first_chunk)
+                            shutil.copyfileobj(source, output, length=1024 * 1024)
+                        target.chmod(member.mode & 0o777)
         error = process.stderr.read().decode("utf-8", errors="replace")
         if process.wait() != 0:
             raise ValueError("Could not create Git source snapshot: " + error.strip())
+    except tarfile.ReadError as exc:
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+        error = process.stderr.read().decode("utf-8", errors="replace")
+        if process.returncode:
+            raise ValueError("Could not create Git source snapshot: " + error.strip()) from exc
+        raise ValueError("Git source archive stream is invalid") from exc
     except Exception:
-        process.kill()
+        if process.poll() is None:
+            process.kill()
         process.wait()
         raise
     finally:
@@ -234,15 +374,13 @@ def _extract_git_archive(repository_root, revision, destination):
             process.stdout.close()
         if process.stderr:
             process.stderr.close()
-
+    return lfs_files
 
 def create_git_snapshot(data):
     job_id = data["job_id"]
     if not re.fullmatch(r"[0-9a-f-]{36}", job_id):
         raise ValueError("Invalid job ID")
     verified = verify_git_revision(data)
-    if verified["has_submodules"]:
-        raise ValueError("Git source snapshots do not yet support submodules")
     state_dir = Path(data["state_dir"]).expanduser().resolve()
     snapshots_dir = state_dir / "snapshots"
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -255,11 +393,22 @@ def create_git_snapshot(data):
     marker = snapshot_root / ".multiserver-source.json"
     working_directory = Path(verified["working_directory"])
     relative_working_directory = working_directory.relative_to(verified["repository_root"])
+    component_revisions = [
+        {"path": item["relative_path"], "revision": item["revision"]}
+        for item in verified["git_components"]
+    ]
     if snapshot_root.exists():
         if not marker.is_file():
             raise ValueError("Existing job source snapshot has no metadata")
         metadata = json.loads(marker.read_text())
-        if metadata.get("revision") != verified["revision"] or metadata.get("working_directory") != relative_working_directory.as_posix():
+        existing_components = metadata.get("components", [{
+            "path": ".", "revision": metadata.get("revision"),
+        }])
+        if (
+            metadata.get("revision") != verified["revision"]
+            or metadata.get("working_directory") != relative_working_directory.as_posix()
+            or existing_components != component_revisions
+        ):
             raise ValueError("Existing job source snapshot does not match this job")
         return {
             "snapshot_root": str(snapshot_root),
@@ -269,7 +418,24 @@ def create_git_snapshot(data):
 
     temporary = Path(tempfile.mkdtemp(prefix="." + job_id + "-", dir=str(snapshots_dir)))
     try:
-        _extract_git_archive(verified["repository_root"], verified["revision"], temporary)
+        lfs_files = []
+        for component in verified["git_components"]:
+            relative_component = PurePosixPath(component["relative_path"])
+            destination = temporary
+            if relative_component != PurePosixPath("."):
+                for part in relative_component.parts:
+                    destination = destination / part
+                    if destination.is_symlink():
+                        raise ValueError("Submodule destination traverses a symlink")
+                    if destination.exists() and not destination.is_dir():
+                        raise ValueError("Submodule destination traverses a non-directory")
+                    destination.mkdir(exist_ok=True)
+            extracted_lfs = _extract_git_archive(
+                component["repository_root"], component["revision"], destination,
+                source_root=component["repository_root"],
+            )
+            for entry in extracted_lfs:
+                lfs_files.append({"component_path": component["relative_path"], **entry})
         marker = temporary / ".multiserver-source.json"
         if marker.exists() or marker.is_symlink():
             raise ValueError("Git source contains a reserved ResearchHub metadata path")
@@ -277,6 +443,8 @@ def create_git_snapshot(data):
             "revision": verified["revision"],
             "working_directory": relative_working_directory.as_posix(),
             "repository_root": verified["repository_root"],
+            "components": component_revisions,
+            "lfs_files": lfs_files,
         }, sort_keys=True))
         try:
             os.rename(str(temporary), str(snapshot_root))
@@ -292,6 +460,56 @@ def create_git_snapshot(data):
         "working_directory": str(snapshot_root / relative_working_directory),
         "revision": verified["revision"],
     }
+
+
+def _snapshot_source_rebuildable(metadata):
+    repository_root = metadata.get("repository_root")
+    revision = metadata.get("revision")
+    if not isinstance(repository_root, str):
+        return False
+    try:
+        verified = verify_git_revision({
+            "working_directory": repository_root,
+            "git_revision": revision,
+        })
+        actual_components = [
+            {"path": item["relative_path"], "revision": item["revision"]}
+            for item in verified["git_components"]
+        ]
+        expected_components = metadata.get("components", [{
+            "path": ".", "revision": revision,
+        }])
+        if actual_components != expected_components:
+            return False
+        component_roots = {
+            item["relative_path"]: Path(item["repository_root"])
+            for item in verified["git_components"]
+        }
+        lfs_files = metadata.get("lfs_files", [])
+        if not isinstance(lfs_files, list):
+            return False
+        for entry in lfs_files:
+            if not isinstance(entry, dict):
+                return False
+            component_path = entry.get("component_path")
+            relative = PurePosixPath(entry.get("path", ""))
+            if (
+                component_path not in component_roots
+                or relative.is_absolute() or not relative.parts or ".." in relative.parts
+                or not re.fullmatch(r"[0-9a-f]{64}", str(entry.get("sha256", "")))
+                or not isinstance(entry.get("size_bytes"), int)
+                or isinstance(entry.get("size_bytes"), bool)
+            ):
+                return False
+            source = component_roots[component_path].joinpath(*relative.parts)
+            if source.is_symlink() or not source.is_file():
+                return False
+            if source.stat().st_size != entry["size_bytes"] or digest(source) != entry["sha256"]:
+                return False
+        return True
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError,
+            subprocess.TimeoutExpired):
+        return False
 
 
 def _validated_snapshot_state(data, allowed_statuses):
@@ -337,17 +555,7 @@ def _validated_snapshot_state(data, allowed_statuses):
         raise ValueError("Source snapshot metadata is invalid")
     if state.get("git_revision") != metadata.get("revision"):
         raise ValueError("Source snapshot revision does not match worker state")
-    repository_root = metadata.get("repository_root")
-    rebuildable = False
-    if isinstance(repository_root, str):
-        try:
-            subprocess.run(
-                ["git", "-C", repository_root, "cat-file", "-e", metadata["revision"] + "^{commit}"],
-                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
-            )
-            rebuildable = True
-        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired, KeyError):
-            pass
+    rebuildable = _snapshot_source_rebuildable(metadata)
     return {
         "job_id": job_id, "state": state, "state_dir": state_dir,
         "state_path": state_path, "snapshot_root": snapshot_root,
@@ -444,9 +652,11 @@ def launch_job(data):
         "state_path": str(state_path),
         "log_path": str(log_path),
         "gpu_indices": data.get("gpu_indices", []),
+        "cleanup_paths": data.get("cleanup_paths", []),
     }
     encoded = __import__("base64").b64encode(json.dumps(payload).encode()).decode("ascii")
     runner = '''import base64, json, os, signal, subprocess, sys, time
+from pathlib import Path
 p = json.loads(base64.b64decode(sys.argv[1]))
 state_path = p["state_path"]
 child = [None]
@@ -479,7 +689,23 @@ with open(p["log_path"], "ab", buffering=0) as log:
     write_state({"job_id":p["job_id"],"status":"running","host":os.uname().nodename,"pid":process.pid,"worker_pid":os.getpid(),"execution_cwd":p["cwd"],"source_snapshot":p["source_snapshot"],"git_revision":p["git_revision"],"log_path":p["log_path"],"started_at":time.time()})
     exit_code = process.wait()
 final_status = "cancelled" if cancelled[0] else ("succeeded" if exit_code == 0 else "failed")
-write_state({"job_id":p["job_id"],"status":final_status,"host":os.uname().nodename,"pid":process.pid,"worker_pid":os.getpid(),"execution_cwd":p["cwd"],"source_snapshot":p["source_snapshot"],"git_revision":p["git_revision"],"exit_code":exit_code,"log_path":p["log_path"],"finished_at":time.time()})
+cleanup_manifest = []
+if final_status == "succeeded":
+    for relative in p["cleanup_paths"]:
+        path = Path(p["cwd"]) / relative
+        item = {"relative_path":relative,"path":str(path)}
+        try:
+            info = path.lstat()
+            if not path.is_file() or path.is_symlink() or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise ValueError("not an owned regular file with a single link")
+            after = path.lstat()
+            if (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns)!=(after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns):
+                raise ValueError("file changed while its cleanup manifest was captured")
+            item.update({"device":info.st_dev,"inode":info.st_ino,"size_bytes":info.st_size,"mtime_ns":info.st_mtime_ns,"status":"ready"})
+        except (OSError, ValueError) as error:
+            item.update({"status":"ineligible","error":str(error)})
+        cleanup_manifest.append(item)
+write_state({"job_id":p["job_id"],"status":final_status,"host":os.uname().nodename,"pid":process.pid,"worker_pid":os.getpid(),"execution_cwd":p["cwd"],"source_snapshot":p["source_snapshot"],"git_revision":p["git_revision"],"exit_code":exit_code,"log_path":p["log_path"],"cleanup_manifest":cleanup_manifest,"finished_at":time.time()})
 '''
     with open(os.devnull, "wb") as null:
         worker = subprocess.Popen(
@@ -541,12 +767,26 @@ def job_logs(data):
     path = Path(data["log_path"]).expanduser()
     if not path.is_file():
         raise ValueError(f"Job log does not exist: {path}")
+    max_bytes = data.get("max_bytes", 65536)
+    offset = data.get("offset")
+    tail = data.get("tail", True)
+    if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or not 1 <= max_bytes <= 262144:
+        raise ValueError("max_bytes must be an integer between 1 and 262144")
+    if offset is not None and (not isinstance(offset, int) or isinstance(offset, bool) or offset < 0):
+        raise ValueError("offset must be a non-negative integer")
+    if not isinstance(tail, bool):
+        raise ValueError("tail must be a Boolean")
     with path.open("rb") as stream:
         stream.seek(0, os.SEEK_END)
         size = stream.tell()
-        stream.seek(max(0, size - data.get("max_bytes", 65536)))
-        content = stream.read().decode("utf-8", errors="replace")
-    return {"log_path": str(path), "content": content}
+        start = max(0, size - max_bytes) if offset is None and tail else (offset or 0)
+        stream.seek(start)
+        content = stream.read(max_bytes)
+    return {
+        "log_path": str(path), "content": content.decode("utf-8", errors="replace"),
+        "next_offset": start + len(content), "size_bytes": size,
+        "truncated": start > 0 and offset is None,
+    }
 
 
 def read_json_asset(data):
@@ -565,12 +805,270 @@ def read_json_asset(data):
     return json.loads(resolved.read_text())
 
 
+def capture_job_cleanup_manifest(data):
+    working_directory = Path(data["working_directory"]).expanduser()
+    if not working_directory.is_absolute() or working_directory.is_symlink():
+        raise ValueError("Job working directory must be an absolute non-symlink directory")
+    working_directory = working_directory.resolve(strict=True)
+    if not working_directory.is_dir():
+        raise ValueError("Job working directory must be a directory")
+    roots = [Path(root).expanduser().resolve(strict=True) for root in data.get("allowed_roots", [])]
+    if not roots:
+        raise ValueError("At least one managed temporary root is required")
+    paths = []
+    for relative_text in data.get("relative_paths", []):
+        relative = Path(relative_text)
+        if not relative_text or relative.is_absolute() or ".." in relative.parts or relative.as_posix() != relative_text:
+            raise ValueError("Cleanup paths must be normalized safe relative paths")
+        target = working_directory / relative
+        if target.is_symlink():
+            raise ValueError("Cleanup target is a symbolic link: " + str(target))
+        resolved = target.resolve(strict=False)
+        if not any(resolved != root and root in resolved.parents for root in roots):
+            raise ValueError("Cleanup target is outside managed temporary roots: " + str(target))
+        item = {"relative_path": relative.as_posix(), "path": str(target)}
+        if target.exists():
+            info = target.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise ValueError("Cleanup target is not an exclusively owned regular file: " + str(target))
+            _ensure_cache_file_closed(target)
+            current = target.lstat()
+            identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+            if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != identity:
+                raise ValueError("Cleanup target changed during inspection: " + str(target))
+            item.update({"device": info.st_dev, "inode": info.st_ino,
+                         "size_bytes": info.st_size, "mtime_ns": info.st_mtime_ns,
+                         "status": "ready"})
+        else:
+            item["status"] = "ready"
+        paths.append(item)
+    return {"manifest": paths}
+
+
+def cleanup_job_files(data):
+    roots = [Path(root).expanduser().resolve(strict=True) for root in data.get("allowed_roots", [])]
+    if not roots:
+        raise ValueError("At least one managed temporary root is required")
+    results = []
+    for item in data.get("manifest", []):
+        path = Path(item["path"]).expanduser()
+        result = {"path": str(path), "deleted": False}
+        try:
+            if not path.exists() and not path.is_symlink():
+                result.update({"deleted": True, "already_absent": True})
+                results.append(result)
+                continue
+            if item.get("status") != "ready":
+                raise ValueError(item.get("error", "file was not eligible at job completion"))
+            resolved = path.resolve(strict=True)
+            if not any(resolved == root or root in resolved.parents for root in roots):
+                raise ValueError("cleanup target is outside managed temporary roots")
+            if path.is_symlink() or not path.is_file() or resolved != path:
+                raise ValueError("cleanup target is no longer the same regular file")
+            info = path.lstat()
+            identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+            expected = (item["device"], item["inode"], item["size_bytes"], item["mtime_ns"])
+            if identity != expected or info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise ValueError("cleanup target identity or ownership changed")
+            if item.get("expected_sha256") and digest(path) != item["expected_sha256"]:
+                raise ValueError("cleanup target content differs from its archived copy")
+            _ensure_cache_file_closed(path)
+            current = path.lstat()
+            if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != expected:
+                raise ValueError("cleanup target changed before removal")
+            os.unlink(path)
+            result.update({"deleted": True, "sha256": item.get("expected_sha256"), "size_bytes": item["size_bytes"]})
+        except (OSError, ValueError, KeyError) as error:
+            result["error"] = str(error)
+        results.append(result)
+    return {"results": results, "deleted_count": sum(item["deleted"] for item in results)}
+
+
+def preview_archive_staging(data):
+    configured_root = Path(data["root"]).expanduser()
+    if not configured_root.is_absolute():
+        raise ValueError("Archive root must be an absolute directory")
+    root = configured_root.resolve(strict=True)
+    if not root.is_dir() or root != configured_root:
+        raise ValueError("Archive root must be a non-symlink directory")
+    staging_root = root / ".staging"
+    if not staging_root.exists():
+        return {"status": "missing", "entries": [], "skipped": []}
+    if staging_root.is_symlink() or not staging_root.is_dir():
+        raise ValueError("Archive staging root is unsafe")
+    active_run_ids = set(data.get("active_run_ids", []))
+    cutoff = data["cutoff"]
+    entries, skipped = [], []
+
+    def inspect_tree(directory):
+        size_bytes = 0
+        latest_mtime = directory.lstat().st_mtime
+        unsafe_path = None
+        item_count = 0
+        for current, directories, filenames in os.walk(directory, topdown=True, followlinks=False):
+            current_path = Path(current)
+            for name in list(directories):
+                child = current_path / name
+                info = child.lstat()
+                if not stat.S_ISDIR(info.st_mode):
+                    unsafe_path = str(child)
+                    directories.remove(name)
+                    continue
+                item_count += 1
+                latest_mtime = max(latest_mtime, info.st_mtime)
+            for name in filenames:
+                child = current_path / name
+                info = child.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    unsafe_path = str(child)
+                    continue
+                item_count += 1
+                size_bytes += info.st_size
+                latest_mtime = max(latest_mtime, info.st_mtime)
+        return size_bytes, latest_mtime, item_count, unsafe_path
+
+    for run_path in sorted(staging_root.iterdir()):
+        if run_path.is_symlink() or not run_path.is_dir():
+            skipped.append({"path": str(run_path), "reason": "staging entry is not a real directory"})
+            continue
+        children = sorted(run_path.iterdir())
+        paths = children or [run_path]
+        for stage_path in paths:
+            if stage_path.is_symlink() or not stage_path.is_dir():
+                skipped.append({"path": str(stage_path), "reason": "staging entry is not a real directory"})
+                continue
+            size_bytes, latest_mtime, item_count, unsafe_path = inspect_tree(stage_path)
+            entry = {
+                "path": str(stage_path),
+                "run_id": run_path.name,
+                "stage_key": stage_path.name if stage_path != run_path else None,
+                "bytes": size_bytes,
+                "modified_at": latest_mtime,
+                "preview_candidate": False,
+            }
+            if unsafe_path:
+                entry.update({"status": "unsafe", "reason": "symlink or special file found: " + unsafe_path})
+            elif run_path.name in active_run_ids:
+                entry.update({"status": "active", "reason": "referenced by an active archive upload"})
+            else:
+                marker = stage_path / ".expected.json"
+                recent = latest_mtime > cutoff
+                if not marker.exists() and item_count == 0:
+                    if recent:
+                        entry.update({"status": "recent_empty", "reason": "empty staging directory is within the retention period"})
+                    else:
+                        entry.update({"status": "empty", "reason": "stale empty staging directory", "preview_candidate": True})
+                elif not marker.exists() or marker.is_symlink() or not marker.is_file():
+                    entry.update({"status": "incomplete_unknown", "reason": "no valid expected manifest, retained for review"})
+                else:
+                    try:
+                        if marker.stat().st_size > 8 * 1024 * 1024:
+                            raise ValueError("expected manifest is too large")
+                        expected = json.loads(marker.read_text())
+                        if not isinstance(expected, dict) or expected.get("run_id") != run_path.name:
+                            raise ValueError("expected manifest does not match its run directory")
+                    except (OSError, ValueError, json.JSONDecodeError) as error:
+                        entry.update({"status": "invalid_manifest", "reason": str(error)})
+                    else:
+                        runs_root = root / "runs"
+                        final = runs_root / run_path.name
+                        final_manifest = final / "manifest.json"
+                        if runs_root.is_symlink() or final.is_symlink() or final_manifest.is_symlink():
+                            entry.update({"status": "unsafe", "reason": "final archive path is symlinked"})
+                        elif final_manifest.is_file():
+                            try:
+                                if final_manifest.stat().st_size > 8 * 1024 * 1024:
+                                    raise ValueError("published manifest is too large")
+                                published_manifest = json.loads(final_manifest.read_text())
+                            except (OSError, ValueError, json.JSONDecodeError) as error:
+                                entry.update({"status": "conflict", "reason": "published manifest cannot be read: " + str(error)})
+                            else:
+                                if published_manifest == expected:
+                                    if recent:
+                                        entry.update({"status": "recent_duplicate_published", "reason": "matching final archive exists and staging is within the retention period"})
+                                    else:
+                                        entry.update({"status": "duplicate_published", "reason": "matching final archive exists", "preview_candidate": True})
+                                else:
+                                    entry.update({"status": "manifest_conflict", "reason": "staged and published manifests differ"})
+                        elif final.exists():
+                            entry.update({"status": "conflict", "reason": "final archive exists without a manifest"})
+                        elif recent:
+                            entry.update({"status": "recent", "reason": "modified within the retention period; staging manifest retained for retry"})
+                        else:
+                            entry.update({"status": "retryable", "reason": "staging manifest is retained for archive retry"})
+            entries.append(entry)
+    return {"status": "scanned", "entries": entries, "skipped": skipped}
+
+
 def inspect_job_output(data):
     root = Path(data["working_directory"]).expanduser().resolve(strict=True)
     relative = data["relative_path"]
-    path = resolve_file(root, relative)
-    stat = path.stat()
-    return {"path": str(path), "size_bytes": stat.st_size, "sha256": digest(path)}
+    path = resolve_output_path(root, relative)
+    if path.is_file():
+        files = [inspect_output_file(root, path)]
+        return {
+            "path": files[0]["path"],
+            "size_bytes": files[0]["size_bytes"],
+            "sha256": files[0]["sha256"],
+            "files": files,
+        }
+    if path.is_dir():
+        files = inspect_output_directory(root, path)
+        if not files:
+            raise ValueError("Output directory contains no regular files: " + relative)
+        return {"files": files}
+    raise ValueError("Output must be a regular file or directory: " + str(path))
+
+
+def resolve_output_path(root, relative):
+    relative_path = Path(relative)
+    if relative_path.is_absolute() or not relative_path.parts:
+        raise ValueError("Output path must be a non-empty relative path: " + str(relative))
+    current = root
+    for part in relative_path.parts:
+        if part == "..":
+            raise ValueError("Output path leaves its working directory: " + str(relative))
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("Symlinks are unsupported: " + str(current))
+    resolved = current.resolve(strict=True)
+    if resolved != root and root not in resolved.parents:
+        raise ValueError("Output path leaves its working directory: " + str(relative))
+    return resolved
+
+
+def inspect_output_file(root, path):
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode):
+        raise ValueError("Output is not a regular file: " + str(path))
+    checksum = digest(path)
+    after = path.lstat()
+    identity_before = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+    identity_after = (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)
+    if identity_before != identity_after:
+        raise ValueError("Output changed while it was being inspected: " + str(path))
+    return {
+        "relative_path": path.relative_to(root).as_posix(),
+        "path": str(path),
+        "size_bytes": after.st_size,
+        "sha256": checksum,
+    }
+
+
+def inspect_output_directory(root, directory):
+    files = []
+    for current, directories, filenames in os.walk(directory, followlinks=False):
+        current_path = Path(current)
+        for name in directories:
+            child = current_path / name
+            if child.is_symlink():
+                raise ValueError("Symlinks are unsupported: " + str(child))
+        for name in filenames:
+            child = current_path / name
+            if child.is_symlink():
+                raise ValueError("Symlinks are unsupported: " + str(child))
+            files.append(inspect_output_file(root, child))
+    return sorted(files, key=lambda entry: entry["relative_path"])
 
 
 def prepare_backup_path(data):
@@ -700,11 +1198,118 @@ def cache_inventory(root, cutoff):
     return summary
 
 
+
+def preview_asset_cache_cleanup(root, cutoff, eligible_hashes):
+    root = Path(root).expanduser()
+    if not root.is_absolute() or root.resolve() != root:
+        raise ValueError("Cache root must be an absolute, non-symlink path")
+    if not root.is_dir():
+        return {"root": str(root), "status": "missing", "candidates": []}
+    eligible = set(eligible_hashes)
+    candidates = []
+    skipped = []
+    for directory in root.iterdir():
+        if directory.name not in eligible or directory.is_symlink() or not directory.is_dir():
+            continue
+        if not re.fullmatch(r"[0-9a-f]{64}", directory.name):
+            continue
+        for path in directory.iterdir():
+            try:
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                    continue
+                if info.st_mtime > cutoff:
+                    continue
+                checksum = digest(path)
+                if checksum != directory.name:
+                    skipped.append({"path": str(path), "reason": "cache content does not match its digest directory"})
+                    continue
+                candidates.append({
+                    "path": str(path), "bytes": info.st_size, "sha256": checksum,
+                    "device": info.st_dev, "inode": info.st_ino, "mtime_ns": info.st_mtime_ns,
+                })
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                skipped.append({"path": str(path), "reason": str(exc)})
+    return {"root": str(root), "status": "scanned", "candidates": candidates, "skipped": skipped}
+
+
+def cleanup_asset_cache(root, candidates, retention_before):
+    root = Path(root).expanduser()
+    if not root.is_absolute() or root.resolve() != root:
+        raise ValueError("Cache root must be an absolute, non-symlink path")
+    results = []
+    for item in candidates:
+        path = Path(item["path"])
+        try:
+            relative = path.relative_to(root)
+            if len(relative.parts) != 2 or relative.parts[0] != item["sha256"]:
+                raise ValueError("cache path is outside the expected digest layout")
+            if not re.fullmatch(r"[0-9a-f]{64}", item["sha256"]):
+                raise ValueError("invalid cache digest")
+            directory = root / item["sha256"]
+            if (root.resolve() != root or directory.is_symlink() or not directory.is_dir()
+                    or directory.resolve() != directory or path.is_symlink()):
+                raise ValueError("cache path is symlinked or its root changed")
+            if not path.exists():
+                results.append({"path": str(path), "sha256": item["sha256"], "bytes": item["bytes"], "deleted": True, "already_absent": True})
+                continue
+            if not path.is_file() or path.resolve() != path:
+                raise ValueError("cache path is not a regular in-root file")
+            info = path.lstat()
+            if info.st_uid != os.getuid() or info.st_nlink != 1:
+                raise ValueError("cache file ownership or link count changed")
+            expected_identity = (
+                item["device"], item["inode"], item["bytes"], item["mtime_ns"]
+            )
+            identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+            if identity != expected_identity:
+                raise ValueError("cache file changed since preview")
+            if info.st_mtime > retention_before or digest(path) != item["sha256"]:
+                raise ValueError("cache file is too recent or its digest changed")
+            verified = path.lstat()
+            if (verified.st_dev, verified.st_ino, verified.st_size, verified.st_mtime_ns) != expected_identity:
+                raise ValueError("cache file changed while its digest was checked")
+            _ensure_cache_file_closed(path)
+            current = path.lstat()
+            if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != expected_identity:
+                raise ValueError("cache file changed before removal")
+            os.unlink(path)
+            results.append({"path": str(path), "sha256": item["sha256"], "bytes": item["bytes"], "deleted": True})
+        except (OSError, ValueError, KeyError) as exc:
+            results.append({"path": str(path), "sha256": item.get("sha256"), "deleted": False, "error": str(exc)})
+    return {"root": str(root), "results": results}
+
+
+def _ensure_cache_file_closed(path):
+    lsof = shutil.which("lsof")
+    fuser = shutil.which("fuser")
+    if lsof:
+        result = subprocess.run([lsof, "-t", "--", str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        if result.returncode == 0 and result.stdout.strip():
+            raise ValueError("cache file is open by a process")
+        if result.returncode not in (0, 1):
+            raise ValueError("could not verify active cache file handles")
+        return
+    if fuser:
+        result = subprocess.run([fuser, "-s", str(path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if result.returncode == 0:
+            raise ValueError("cache file is open by a process")
+        if result.returncode != 1:
+            raise ValueError("could not verify active cache file handles")
+        return
+    raise ValueError("lsof or fuser is required to verify active cache file handles")
+
 def dispatch(operation, data):
     if operation == "inventory":
         return inventory(data["roots"], data["usage_paths"])
     if operation == "cache_inventory":
         return cache_inventory(data["root"], data["cutoff"])
+    if operation == "preview_asset_cache_cleanup":
+        return preview_asset_cache_cleanup(data["root"], data["cutoff"], data["eligible_hashes"])
+    if operation == "cleanup_asset_cache":
+        return cleanup_asset_cache(data["root"], data["candidates"], data["retention_before"])
     if operation == "telemetry":
         return telemetry(data["roots"])
     if operation == "launch_job":
@@ -723,8 +1328,14 @@ def dispatch(operation, data):
         return job_logs(data)
     if operation == "read_json_asset":
         return read_json_asset(data)
+    if operation == "capture_job_cleanup_manifest":
+        return capture_job_cleanup_manifest(data)
+    if operation == "cleanup_job_files":
+        return cleanup_job_files(data)
     if operation == "inspect_job_output":
         return inspect_job_output(data)
+    if operation == "preview_archive_staging":
+        return preview_archive_staging(data)
     if operation == "prepare_backup_path":
         return prepare_backup_path(data)
     if operation == "inspect_backup_file":
@@ -778,6 +1389,10 @@ def dispatch(operation, data):
     except OSError as exc:
         if exc.errno not in (errno.EEXIST, errno.ENOTEMPTY) or not published(final, manifest):
             raise
+    try:
+        stage.parent.rmdir()
+    except OSError:
+        pass
     return str(final)
 
 

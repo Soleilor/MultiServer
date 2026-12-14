@@ -5,33 +5,44 @@ import os
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt, StrictStr
 
-from .cli import cluster_status, refresh_job, run_next_job
+from .cli import cluster_status, diagnose_gpu_oom, configured_environment_launchers, refresh_job, run_next_job
 from .assets import AssetRegistry
 from .jobs import JobQueue
 from .experiments import compare_experiments
+from .input_requirements import InputResolutionError, resolve_job_inputs
 from .lifecycle import CleanupManager
-from .projects import list_projects
-from .sweeps import expand_parameter_sweep
+from .projects import ProjectRegistry, list_projects
+from .sweeps import expand_parameter_sweep, sweep_status
 from .node_registry import ActiveNodeJobsError, NodeAlreadyExistsError, NodeRegistry
 
 
 class JobSubmission(BaseModel):
     name: str
+    priority: StrictInt = Field(default=0, ge=-1000, le=1000)
     command: list[str]
     working_directory: str
     env: dict[str, str] = Field(default_factory=dict)
     resources: dict = Field(default_factory=dict)
     project: Optional[str] = None
     git_revision: Optional[str] = None
+    dataset_version: Optional[str] = None
+    required_environment: Optional[StrictStr] = None
     seed: Optional[int] = None
+    parameters: dict = Field(default_factory=dict)
     inputs: list[str] = Field(default_factory=list)
+    input_requirements: list[dict] = Field(default_factory=list)
     outputs: list[str] = Field(default_factory=list)
+    cleanup_paths: list[str] = Field(default_factory=list)
     depends_on: list[str] = Field(default_factory=list)
+
+
+class RetrySubmission(BaseModel):
+    resources: Optional[dict] = None
 
 
 class ParameterSweepSubmission(JobSubmission):
@@ -66,6 +77,18 @@ class NodeRegistration(BaseModel):
     worker_asset_cache: Optional[str] = None
     worker_fetch_launcher: Optional[str] = None
     weft_host: Optional[str] = None
+    managed_temporary_roots: list[str] = Field(default_factory=list)
+    environments: dict[StrictStr, list[StrictStr]] = Field(default_factory=dict)
+
+
+class ProjectRegistration(BaseModel):
+    class Config:
+        extra = "forbid"
+
+    project_id: str
+    name: Optional[str] = None
+    repository: Optional[str] = None
+    documentation_path: Optional[str] = None
 
 
 class CleanupApproval(BaseModel):
@@ -84,6 +107,7 @@ def create_app(config_path=None, queue=None):
     )
     job_queue = queue or JobQueue(database)
     registry = AssetRegistry(database)
+    project_registry = ProjectRegistry(database)
     node_registry = NodeRegistry(path, database)
     ssh_password = os.environ.get("MULTISERVER_SSH_PASSWORD")
     cleanup_roots = config.get("managed_cache_roots", [])
@@ -96,6 +120,7 @@ def create_app(config_path=None, queue=None):
     app.state.config = config
     app.state.queue = job_queue
     app.state.assets = registry
+    app.state.projects = project_registry
     app.state.cleanup = cleanup
     dashboard = Path(__file__).with_name("dashboard")
     app.mount("/dashboard", StaticFiles(directory=dashboard), name="dashboard")
@@ -115,6 +140,13 @@ def create_app(config_path=None, queue=None):
         for node_id, node in nodes.items():
             node["reserved_gpu_indices"] = reservations.get(node_id, [])
         return nodes
+
+    @app.get("/api/cluster/history")
+    def get_cluster_history(hours: int = 24, node_id: Optional[str] = None):
+        try:
+            return job_queue.cluster_telemetry_history(hours=hours, node_id=node_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
 
     def reload_config():
         config.clear()
@@ -160,6 +192,15 @@ def create_app(config_path=None, queue=None):
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
+    @app.get("/api/storage/cleanup/history")
+    def get_storage_cleanup_history(limit: int = Query(default=20, ge=1, le=100)):
+        if cleanup is None:
+            raise HTTPException(status_code=409, detail="managed_cache_roots are not configured")
+        try:
+            return cleanup.history(limit=limit)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
     @app.post("/api/storage/cleanup/preview")
     def preview_storage_cleanup():
         if cleanup is None:
@@ -183,8 +224,28 @@ def create_app(config_path=None, queue=None):
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
+    @app.get("/api/experiments")
+    def search_recorded_experiments(
+        query: Optional[str] = Query(default=None, max_length=256),
+        project_id: Optional[str] = Query(default=None, max_length=256),
+        state: Optional[str] = None,
+        dataset_version: Optional[str] = Query(default=None, max_length=256),
+        git_revision: Optional[str] = Query(default=None, max_length=64),
+        seed: Optional[int] = None,
+        node_id: Optional[str] = Query(default=None, max_length=128),
+        limit: int = Query(default=100, ge=1, le=1000),
+    ):
+        try:
+            return job_queue.list(
+                state=state, limit=limit, project_id=project_id, query=query,
+                dataset_version=dataset_version, git_revision=git_revision,
+                seed=seed, node_id=node_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
     @app.get("/api/experiments/compare")
-    def compare_recorded_experiments(experiment_ids: List[str]):
+    def compare_recorded_experiments(experiment_ids: List[str] = Query(...)):
         try:
             return compare_experiments(experiment_ids, config, job_queue, registry, password=ssh_password)
         except ValueError as exc:
@@ -192,7 +253,27 @@ def create_app(config_path=None, queue=None):
 
     @app.get("/api/projects")
     def get_projects():
-        return list_projects(job_queue, registry)
+        return list_projects(job_queue, registry, project_registry)
+
+    @app.get("/api/projects/{project_id}")
+    def get_project(project_id: str):
+        try:
+            known_projects = list_projects(job_queue, registry, project_registry)
+            return project_registry.get(project_id, known_projects)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.post("/api/projects", status_code=201)
+    def register_project(project: ProjectRegistration):
+        values = project.model_dump() if hasattr(project, "model_dump") else project.dict()
+        try:
+            return project_registry.register(**values)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/storage/assets-summary")
+    def get_registered_asset_storage_summary():
+        return registry.storage_summary()
 
     @app.get("/api/assets")
     def search_assets(
@@ -203,11 +284,13 @@ def create_app(config_path=None, queue=None):
         limit: int = 100,
         experiment_id: Optional[str] = None,
         offset: int = 0,
+        include_total: bool = False,
     ):
         try:
             return registry.search(
                 query=query, asset_type=asset_type, project_id=project_id,
                 pinned=pinned, limit=limit, experiment_id=experiment_id, offset=offset,
+                include_total=include_total,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
@@ -216,6 +299,13 @@ def create_app(config_path=None, queue=None):
     def get_asset(asset_id):
         try:
             return registry.get(asset_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/assets/{asset_id}/dependencies")
+    def get_asset_dependency_graph(asset_id: str, limit: int = Query(default=500, ge=1, le=5000)):
+        try:
+            return registry.dependency_graph(asset_id, limit=limit)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -245,17 +335,30 @@ def create_app(config_path=None, queue=None):
     def submit_job(submission: JobSubmission):
         values = submission.model_dump() if hasattr(submission, "model_dump") else submission.dict()
         try:
+            values = resolve_job_inputs(values, registry)
             return job_queue.submit(values)
+        except InputResolutionError as exc:
+            raise HTTPException(status_code=422, detail=exc.payload)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/api/sweeps/{sweep_id}")
+    def get_parameter_sweep(sweep_id: str):
+        try:
+            return sweep_status(sweep_id, config, job_queue, registry, password=ssh_password)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
 
     @app.post("/api/jobs/sweep", status_code=201)
     def submit_parameter_sweep(submission: ParameterSweepSubmission):
         values = submission.model_dump() if hasattr(submission, "model_dump") else submission.dict()
         try:
+            values = resolve_job_inputs(values, registry)
             sweep_id, specifications = expand_parameter_sweep(values)
             jobs = job_queue.submit_many(specifications)
             return {"sweep_id": sweep_id, "job_count": len(jobs), "jobs": jobs}
+        except InputResolutionError as exc:
+            raise HTTPException(status_code=422, detail=exc.payload)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
 
@@ -263,11 +366,27 @@ def create_app(config_path=None, queue=None):
     def schedule_job():
         return job_queue.reserve_next(
             cluster_status(config, password=ssh_password), config.get("input_locations"),
+            max_shared_gpu_utilization_percent=config.get("scheduler", {}).get(
+                "max_shared_gpu_utilization_percent", 50,
+            ),
+            environment_launchers=configured_environment_launchers(config),
         )
 
     @app.post("/api/jobs/run-next")
     def execute_next_job():
         return run_next_job(config, job_queue, password=ssh_password)
+
+    @app.post("/api/jobs/{job_id}/archive")
+    def archive_experiment(job_id):
+        try:
+            job = job_queue.get(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        if job["state"] != "succeeded":
+            raise HTTPException(status_code=409, detail="Only successfully completed experiments can be archived")
+        if not job["spec"].get("outputs"):
+            raise HTTPException(status_code=409, detail="Experiment has no declared outputs to archive")
+        return refresh_job(config, job_queue, job, password=ssh_password)
 
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id):
@@ -278,12 +397,13 @@ def create_app(config_path=None, queue=None):
                     from .weft_backend import WeftBackend
                     return WeftBackend(config, password=ssh_password).cancel(job["backend_job_id"])
                 node = config["nodes"].get(job["assigned_node"])
-                if not node or not node.get("ssh_host"):
+                if node is None:
                     raise HTTPException(status_code=409, detail="Assigned node is not configured")
                 from .cli import call_endpoint
+                from .credentials import password_for_node
                 return call_endpoint(
-                    node["ssh_host"], "cancel_job",
-                    password=ssh_password,
+                    node.get("ssh_host"), "cancel_job",
+                    password=password_for_node(config, job["assigned_node"], ssh_password),
                     state_path=job["remote_state_path"],
                 )
             return job_queue.cancel(job_id)
@@ -291,30 +411,56 @@ def create_app(config_path=None, queue=None):
             raise HTTPException(status_code=409, detail=str(exc))
 
     @app.post("/api/jobs/{job_id}/retry", status_code=201)
-    def retry_job(job_id):
+    def retry_job(job_id, submission: Optional[RetrySubmission] = None):
         try:
-            return job_queue.retry(job_id)
+            overrides = submission.resources if submission is not None else None
+            return job_queue.retry(job_id, resource_overrides=overrides)
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc))
 
     @app.get("/api/jobs/{job_id}/logs")
-    def get_logs(job_id):
+    def get_logs(job_id, offset: Optional[int] = None, max_bytes: int = 65536, tail: bool = True):
+        if not 1 <= max_bytes <= 262144 or (offset is not None and offset < 0):
+            raise HTTPException(status_code=422, detail="Invalid log offset or byte limit")
         try:
             job = job_queue.get(job_id)
             if job.get("execution_backend") == "weft":
                 from .weft_backend import WeftBackend
-                logs = WeftBackend(config, password=ssh_password).logs(job["backend_job_id"])
-                return {"job_id": job["job_id"], "content": logs}
+                raw = WeftBackend(config, password=ssh_password).logs(job["backend_job_id"]).encode("utf-8")
+                start = max(0, len(raw) - max_bytes) if offset is None and tail else (offset or 0)
+                content = raw[start:start + max_bytes]
+                return {
+                    "job_id": job["job_id"], "content": content.decode("utf-8", errors="replace"),
+                    "next_offset": start + len(content), "size_bytes": len(raw),
+                    "truncated": start > 0 and offset is None,
+                }
             node = config["nodes"].get(job["assigned_node"])
             if not node or not job.get("log_path"):
                 raise HTTPException(status_code=409, detail="Job has no remote log")
             from .cli import call_endpoint
+            from .credentials import password_for_node
             return call_endpoint(
-                node["ssh_host"], "job_logs", password=ssh_password,
-                log_path=job["log_path"],
+                node.get("ssh_host"), "job_logs",
+                password=password_for_node(config, job["assigned_node"], ssh_password),
+                log_path=job["log_path"], offset=offset, max_bytes=max_bytes, tail=tail,
             )
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+
+    @app.get("/api/jobs/{job_id}/diagnostics/oom")
+    def diagnose_failed_job_oom(job_id):
+        try:
+            job = job_queue.get(job_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        if job["state"] != "failed":
+            raise HTTPException(status_code=409, detail="Only failed jobs can be diagnosed")
+        try:
+            return diagnose_gpu_oom(config, job_queue, job, password=ssh_password)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=502, detail="Could not read the failed job log: " + str(exc))
 
     return app
 

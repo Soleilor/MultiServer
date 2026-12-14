@@ -1,0 +1,13 @@
+[Unit]
+Description=MultiServer MLflow Tracking Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/multiserver/source/deploy/multiserver-run-mlflow.sh
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target
