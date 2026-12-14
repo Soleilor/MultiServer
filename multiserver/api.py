@@ -23,6 +23,7 @@ from .sweeps import expand_parameter_sweep, sweep_status
 from .node_registry import ActiveNodeJobsError, NodeAlreadyExistsError, NodeRegistry
 from .source_inputs import resolve_source_inputs
 from .placement import placement_report
+from .source_workspace import resolve_source_workspace
 
 
 class SourceInputLocation(BaseModel):
@@ -34,11 +35,20 @@ class SourceInputLocation(BaseModel):
     path: StrictStr
 
 
+class SourceWorkspaceLocation(BaseModel):
+    class Config:
+        extra = "forbid"
+
+    node_id: Optional[StrictStr] = None
+    path: StrictStr
+
+
 class JobSubmission(BaseModel):
     name: str
     priority: StrictInt = Field(default=0, ge=-1000, le=1000)
     command: list[str]
-    working_directory: str
+    working_directory: Optional[StrictStr] = None
+    source_workspace: Optional[Union[StrictStr, SourceWorkspaceLocation]] = None
     env: dict[str, str] = Field(default_factory=dict)
     resources: dict = Field(default_factory=dict)
     project: Optional[str] = None
@@ -412,6 +422,7 @@ def create_app(config_path=None, queue=None):
         try:
             values = resolve_job_inputs(values, registry)
             values = resolve_source_inputs(values, config, password=ssh_password)
+            values = resolve_source_workspace(values, config, password=ssh_password)
             report = current_placement(values)
             if report["status"] == "impossible":
                 raise HTTPException(status_code=422, detail={
@@ -440,6 +451,7 @@ def create_app(config_path=None, queue=None):
         try:
             values = resolve_job_inputs(values, registry)
             values = resolve_source_inputs(values, config, password=ssh_password)
+            values = resolve_source_workspace(values, config, password=ssh_password)
             sweep_id, specifications = expand_parameter_sweep(values)
             report = current_placement(values)
             if report["status"] == "impossible":

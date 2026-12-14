@@ -12,7 +12,7 @@ The Dashboard job-list routes now read SQLite without performing remote reconcil
 
 ## Remaining workflow gaps
 
-The node 45 deployment resolves and stages exact data paths, but `working_directory` still names a directory that must already exist on the selected worker. MultiServer does not yet accept a code-repository path and stage that workspace to another worker.
+The deployed node 45 version resolves and stages exact data paths, but still requires the code repository to exist on the selected worker. A local implementation of `source_workspace` now stages a clean pinned Git commit across workers. It remains undeployed pending tests, documentation archival on node 37, a fresh production queue check and an isolated live smoke task.
 
 The archive failover implementation is deployed in code, but the private node 45 configuration currently has only the primary `storage.root` and no `fallbacks`. Publication failover to the node 37 archive is therefore not enabled. The existing archive root and asset locations remain unchanged.
 

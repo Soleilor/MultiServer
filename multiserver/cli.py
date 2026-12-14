@@ -39,6 +39,7 @@ from .archive_storage import storage_targets, target_for_path, choose_target
 from .input_requirements import resolve_job_inputs
 from .source_inputs import resolve_source_inputs
 from .placement import live_placement_report
+from .source_workspace import resolve_source_workspace
 
 
 ENDPOINT_SOURCE = Path(__file__).with_name("endpoint.py")
@@ -242,24 +243,145 @@ def prepare_worker_source_inputs(config, job, node, password=None):
     return paths, manifest
 
 
+def source_workspace_needs_worker_cache(spec, worker_node_id, backend="ssh"):
+    workspace = spec.get("source_workspace")
+    return bool(spec.get("source_inputs")) or (
+        isinstance(workspace, dict)
+        and (workspace.get("node_id") != worker_node_id or backend == "weft")
+    )
+
+
 def cleanup_worker_source_inputs(config, job, node, password=None, raise_errors=True):
-    if not job["spec"].get("source_inputs") or not job.get("assigned_node"):
+    if not source_workspace_needs_worker_cache(
+        job["spec"], job.get("assigned_node"), job.get("execution_backend", "ssh"),
+    ):
         return {"deleted": True, "status": "not_requested"}
     try:
         timeout = config.get("source_input_cleanup_timeout_seconds", 15)
         if not isinstance(timeout, int) or isinstance(timeout, bool) or not 1 <= timeout <= 3600:
             raise ValueError("source_input_cleanup_timeout_seconds must be an integer from 1 to 3600")
+        node_password = password_for_node(config, job["assigned_node"], password)
+        host = node.get("ssh_host") or node.get("weft_host")
+        root = node.get("worker_asset_cache", "~/.cache/multiserver/assets")
         result = call_endpoint(
-            node.get("ssh_host") or node.get("weft_host"), "cleanup_source_cache",
-            password=password_for_node(config, job["assigned_node"], password),
-            root=node.get("worker_asset_cache", "~/.cache/multiserver/assets"),
-            job_id=job["job_id"], timeout=timeout,
+            host, "cleanup_source_cache", password=node_password,
+            root=root, job_id=job["job_id"], timeout=timeout,
         )
+        workspace = job["spec"].get("source_workspace")
+        if (isinstance(workspace, dict) and (
+                workspace.get("node_id") != job.get("assigned_node")
+                or job.get("execution_backend") == "weft"
+        )):
+            source_node = config["nodes"][workspace["node_id"]]
+            export_receipt = call_endpoint(
+                source_node.get("ssh_host"), "cleanup_workspace_export",
+                password=password_for_node(config, workspace["node_id"], password),
+                root=source_node.get("worker_asset_cache", "~/.cache/multiserver/assets"),
+                job_id=job["job_id"], git_revision=job["spec"]["git_revision"],
+                timeout=timeout,
+            )
+            result["workspace_export"] = export_receipt
         return dict(result, status="cleaned")
     except Exception as exc:
         if raise_errors:
             raise
         return {"status": "failed", "error": str(exc)}
+
+
+def prepare_worker_source_workspace(config, job, node, password=None, backend="ssh"):
+    workspace = job["spec"].get("source_workspace")
+    if not workspace:
+        return None
+    if workspace["node_id"] == job["assigned_node"] and backend == "ssh":
+        return {
+            "working_directory": workspace["path"],
+            "snapshot_path": None,
+            "staged": False,
+            "export_snapshot": False,
+            "manifest": {
+                "name": "source_workspace", "node_id": workspace["node_id"],
+                "path": workspace["path"], "git_revision": job["spec"]["git_revision"],
+            },
+        }
+
+    source_node = config["nodes"][workspace["node_id"]]
+    source_host = source_node.get("ssh_host")
+    target_host = node.get("ssh_host") or node.get("weft_host")
+    source_password = password_for_node(config, workspace["node_id"], password)
+    target_password = password_for_node(config, job["assigned_node"], password)
+    source_cache_root = source_node.get("worker_asset_cache", "~/.cache/multiserver/assets")
+    target_cache_root = node.get("worker_asset_cache", "~/.cache/multiserver/assets")
+    export = None
+    try:
+        export = call_endpoint(
+            source_host, "prepare_workspace_export", password=source_password,
+            root=source_cache_root, job_id=job["job_id"],
+            working_directory=workspace["path"], git_revision=job["spec"]["git_revision"],
+            allowed_roots=source_node.get("asset_source_roots", []), timeout=3600,
+        )
+        expected = call_endpoint(
+            source_host, "inspect_workspace_snapshot", password=source_password,
+            root=source_cache_root, job_id=job["job_id"], path=export["snapshot_root"],
+            role="export", git_revision=job["spec"]["git_revision"], timeout=3600,
+        )
+        same_worker = workspace["node_id"] == job["assigned_node"]
+        if same_worker:
+            staged_root = export["snapshot_root"]
+            actual = expected
+        else:
+            target = call_endpoint(
+                target_host, "prepare_source_cache", password=target_password,
+                root=target_cache_root, job_id=job["job_id"], name="workspace", timeout=60,
+            )
+            stream_remote_input(
+                source_host, export["snapshot_root"], target_host, target["path"],
+                source_password=source_password, target_password=target_password,
+                timeout=config.get("source_workspace_transfer_timeout_seconds", 3600),
+            )
+            staged_root = str(Path(target["path"]) / job["job_id"])
+            actual = call_endpoint(
+                target_host, "inspect_workspace_snapshot", password=target_password,
+                root=target_cache_root, job_id=job["job_id"], path=staged_root,
+                role="staged", git_revision=job["spec"]["git_revision"], timeout=3600,
+            )
+        if actual["files"] != expected["files"]:
+            raise RuntimeError("Staged source workspace differs from the Git snapshot file manifest")
+        if actual["working_directory"] != expected["working_directory"]:
+            raise RuntimeError("Staged source workspace has a different working directory")
+        relative_working_directory = Path(expected["working_directory"])
+        execution_directory = Path(staged_root) / relative_working_directory
+        if same_worker:
+            execution_directory = Path(export["working_directory"])
+        return {
+            "working_directory": str(execution_directory),
+            "snapshot_path": staged_root,
+            "staged": not same_worker,
+            "export_snapshot": same_worker,
+            "manifest": {
+                "name": "source_workspace", "node_id": workspace["node_id"],
+                "path": workspace["path"], "git_revision": job["spec"]["git_revision"],
+                "file_count": expected["file_count"], "size_bytes": expected["size_bytes"],
+            },
+        }
+    except Exception:
+        cleanup_worker_source_inputs(config, job, node, password=password, raise_errors=False)
+        if workspace["node_id"] == job["assigned_node"]:
+            try:
+                call_endpoint(
+                    source_host, "cleanup_workspace_export", password=source_password,
+                    root=source_cache_root, job_id=job["job_id"],
+                    git_revision=job["spec"]["git_revision"], timeout=60,
+                )
+            except Exception:
+                pass
+        raise
+    finally:
+        if workspace["node_id"] != job["assigned_node"]:
+            call_endpoint(
+                source_host, "cleanup_workspace_export", password=source_password,
+                root=source_cache_root, job_id=job["job_id"],
+                git_revision=job["spec"]["git_revision"], timeout=60,
+            )
 
 
 def transfer(source, target, *, host=None, upload=False, resume=False, password=None):
@@ -468,6 +590,30 @@ def automatic_output_cleanup_paths(node, spec):
     return list(spec.get("outputs", []))
 
 
+def _cleanup_workspace_export(config, job, password=None):
+    workspace = job["spec"].get("source_workspace")
+    if not isinstance(workspace, dict):
+        return {"cleaned": True, "already_removed": True}
+    source_node = config["nodes"][workspace["node_id"]]
+    return call_endpoint(
+        source_node.get("ssh_host"), "cleanup_workspace_export",
+        password=password_for_node(config, workspace["node_id"], password),
+        root=source_node.get("worker_asset_cache", "~/.cache/multiserver/assets"),
+        job_id=job["job_id"], git_revision=job["spec"]["git_revision"], timeout=60,
+    )
+
+
+def _set_source_cache_cleanup(queue, config, job, node, password=None):
+    receipt = cleanup_worker_source_inputs(
+        config, job, node, password=password, raise_errors=False,
+    )
+    queue.set_source_input_cleanup(
+        job["job_id"], "cleaned" if receipt.get("status") == "cleaned" else "failed",
+        receipt=receipt if receipt.get("status") == "cleaned" else None,
+        error=receipt.get("error"),
+    )
+
+
 def run_next_job(config, queue, password=None):
     cluster = cluster_status(config, password=password)
     queue.record_cluster_telemetry(
@@ -485,43 +631,56 @@ def run_next_job(config, queue, password=None):
     spec = job["spec"]
     node = config["nodes"][job["assigned_node"]]
     node_password = password_for_node(config, job["assigned_node"], password)
-    if config.get("scheduler", {}).get("backend", "ssh") == "weft":
+    backend_name = config.get("scheduler", {}).get("backend", "ssh")
+    if backend_name == "weft":
         backend = WeftBackend(config, password=password)
-        weft_cleanup_paths = list(dict.fromkeys(
+        cleanup_paths = list(dict.fromkeys(
             spec.get("cleanup_paths", []) + automatic_output_cleanup_paths(node, spec)
         ))
         remote = None
+        workspace = None
         try:
             host = node.get("weft_host") or node.get("ssh_host")
             if not host:
-                raise ValueError(f"No Weft host configured for node {job['assigned_node']}")
-            if spec.get("git_revision"):
+                raise ValueError("No Weft host configured for node {}".format(job["assigned_node"]))
+            if spec.get("git_revision") and not spec.get("source_workspace"):
                 ssh_host = node.get("ssh_host") or host
                 call_endpoint(
                     ssh_host, "verify_git_revision", password=node_password,
-                    working_directory=spec.get("working_directory"),
+                    working_directory=spec["working_directory"],
                     git_revision=spec["git_revision"],
                 )
-            execution_spec = dict(spec)
-            execution_spec["command"] = resolved_execution_command(job, spec)
+            workspace = prepare_worker_source_workspace(
+                config, job, node, password=password, backend="weft",
+            )
             source_paths, source_manifest = prepare_worker_source_inputs(
                 config, job, node, password=password,
             )
+            if workspace:
+                source_manifest.append(workspace["manifest"])
+            execution_spec = dict(spec)
+            execution_spec["working_directory"] = (
+                workspace["working_directory"] if workspace else spec["working_directory"]
+            )
+            execution_spec["command"] = resolved_execution_command(job, spec)
+            execution_spec["env"] = dict(spec.get("env", {}))
             if source_manifest:
                 queue.set_source_input_manifest(job["job_id"], source_manifest)
-                execution_spec["env"] = dict(spec.get("env", {}))
                 execution_spec["env"]["MULTISERVER_INPUTS_JSON"] = json.dumps(source_paths)
+            if workspace:
+                execution_spec["env"]["MULTISERVER_GIT_REVISION"] = spec["git_revision"]
+                execution_spec["env"]["MULTISERVER_SOURCE_SNAPSHOT"] = workspace["snapshot_path"]
             remote = backend.submit(
                 execution_spec, host, job["job_id"],
                 gpu_indices=job.get("reserved_gpu_indices", []),
             )
-            remote_job_id = remote["job_id"]
             return queue.start(
                 job["job_id"], job["assigned_node"], None,
-                "weft:" + remote_job_id, None,
-                execution_backend="weft", backend_job_id=remote_job_id,
+                "weft:" + remote["job_id"], None,
+                execution_backend="weft", backend_job_id=remote["job_id"],
                 backend_source_pin=remote.get("source_pin"),
-                cleanup_status="pending" if weft_cleanup_paths else "not_requested",
+                execution_working_directory=execution_spec["working_directory"],
+                cleanup_status="pending" if cleanup_paths else "not_requested",
             )
         except Exception as exc:
             if remote and remote.get("job_id"):
@@ -530,22 +689,22 @@ def run_next_job(config, queue, password=None):
                 except Exception:
                     pass
             queue.fail_launch(job["job_id"], str(exc))
-            if spec.get("source_inputs"):
-                if remote and remote.get("job_id"):
+            if remote and remote.get("job_id"):
+                queue.set_source_input_cleanup(
+                    job["job_id"], "not_requested",
+                    error="Weft accepted the job but queue start failed; retain staged inputs until remote task state is reconciled",
+                )
+            elif source_workspace_needs_worker_cache(spec, job["assigned_node"], "weft"):
+                _set_source_cache_cleanup(queue, config, job, node, password=password)
+            elif workspace and workspace.get("export_snapshot"):
+                try:
+                    _cleanup_workspace_export(config, job, password=password)
+                except Exception as cleanup_error:
                     queue.set_source_input_cleanup(
-                        job["job_id"], "not_requested",
-                        error="Weft accepted the job but queue start failed; retain staged inputs until remote task state is reconciled",
-                    )
-                else:
-                    receipt = cleanup_worker_source_inputs(
-                        config, job, node, password=password, raise_errors=False,
-                    )
-                    queue.set_source_input_cleanup(
-                        job["job_id"], "cleaned" if receipt.get("status") == "cleaned" else "failed",
-                        receipt=receipt if receipt.get("status") == "cleaned" else None,
-                        error=receipt.get("error"),
+                        job["job_id"], "failed", error=str(cleanup_error),
                     )
             raise
+
     cleanup_paths = list(dict.fromkeys(
         spec.get("cleanup_paths", []) + automatic_output_cleanup_paths(node, spec)
     ))
@@ -558,6 +717,11 @@ def run_next_job(config, queue, password=None):
         source_paths, source_manifest = prepare_worker_source_inputs(
             config, job, node, password=password,
         )
+        workspace = prepare_worker_source_workspace(
+            config, job, node, password=password, backend="ssh",
+        )
+        if workspace:
+            source_manifest.append(workspace["manifest"])
         if source_manifest:
             queue.set_source_input_manifest(job["job_id"], source_manifest)
         input_paths = dict(asset_paths)
@@ -566,12 +730,17 @@ def run_next_job(config, queue, password=None):
         env = dict(spec.get("env", {}))
         if input_paths:
             env["MULTISERVER_INPUTS_JSON"] = json.dumps(input_paths)
+        execution_directory = (
+            workspace["working_directory"] if workspace else spec["working_directory"]
+        )
         remote = call_endpoint(
             node.get("ssh_host"), "launch_job", password=node_password,
             job_id=job["job_id"], command=resolved_execution_command(job, spec),
-            working_directory=spec.get("working_directory"), env=env,
+            working_directory=execution_directory, env=env,
             state_dir=state_dir, gpu_indices=job.get("reserved_gpu_indices", []),
             git_revision=spec.get("git_revision"),
+            prepared_source_snapshot_path=(workspace["snapshot_path"] if workspace and workspace["staged"] else None),
+            worker_asset_cache=node.get("worker_asset_cache", "~/.cache/multiserver/assets"),
             cleanup_paths=cleanup_paths,
         )
         return queue.start(
@@ -591,6 +760,14 @@ def run_next_job(config, queue, password=None):
             except Exception:
                 pass
         queue.fail_launch(job["job_id"], str(exc))
+        if source_workspace_needs_worker_cache(spec, job["assigned_node"], "ssh"):
+            if remote is None:
+                _set_source_cache_cleanup(queue, config, job, node, password=password)
+            else:
+                queue.set_source_input_cleanup(
+                    job["job_id"], "pending",
+                    error="Worker launch was interrupted; staged source remains until worker state is reconciled",
+                )
         raise
 
 
@@ -835,7 +1012,9 @@ def refresh_job(config, queue, job, password=None):
             job = queue.set_job_cleanup(job["job_id"], "failed", error=str(exc))
     if (
         job["state"] in ("succeeded", "failed", "cancelled")
-        and job["spec"].get("source_inputs")
+        and source_workspace_needs_worker_cache(
+            job["spec"], job.get("assigned_node"), job.get("execution_backend", "ssh"),
+        )
         and (
             job.get("source_input_cleanup_status") == "pending"
             or (
@@ -1545,12 +1724,14 @@ def main():
             if args.jobs_command == "submit":
                 spec = yaml.safe_load(args.spec.read_text())
                 spec = resolve_source_inputs(resolve_job_inputs(spec, registry), config, password=password)
+                spec = resolve_source_workspace(spec, config, password=password)
                 placement = live_placement_report(spec, config, queue, password=password)
                 result = queue.submit(spec)
                 result["placement"] = placement
             elif args.jobs_command == "sweep":
                 spec = yaml.safe_load(args.spec.read_text())
                 spec = resolve_source_inputs(resolve_job_inputs(spec, registry), config, password=password)
+                spec = resolve_source_workspace(spec, config, password=password)
                 placement = live_placement_report(spec, config, queue, password=password)
                 sweep_id, specifications = expand_parameter_sweep(spec)
                 jobs = queue.submit_many(specifications)

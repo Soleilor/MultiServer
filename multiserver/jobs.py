@@ -533,12 +533,20 @@ class JobQueue:
         now = time.time()
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            current_spec = json.loads(connection.execute(
+                "SELECT spec_json FROM jobs WHERE job_id=?", (job_id,),
+            ).fetchone()["spec_json"])
+            workspace = current_spec.get("source_workspace")
+            staged_workspace = isinstance(workspace, dict) and (
+                workspace.get("node_id") != node_id or execution_backend == "weft"
+            )
+            source_cache_cleanup = bool(current_spec.get("source_inputs")) or staged_workspace
             cursor = connection.execute(
                 "UPDATE jobs SET state='running',assigned_node=?,worker_pid=?,remote_state_path=?,log_path=?,execution_backend=?,backend_job_id=?,backend_source_pin=?,execution_working_directory=?,source_snapshot_path=?,source_snapshot_status=?,source_snapshot_error=NULL,source_input_cleanup_status=?,source_input_cleanup_error=NULL,source_input_cleanup_receipt_json=NULL,cleanup_status=?,cleanup_error=?,cleanup_manifest_json='[]',cleanup_receipt_json=NULL,updated_at=? WHERE job_id=? AND state='queued' AND assigned_node=?",
                 (node_id, worker_pid, state_path, log_path, execution_backend, backend_job_id, backend_source_pin,
                  execution_working_directory, source_snapshot_path,
                  "ready" if source_snapshot_path else "not_requested",
-                 "pending" if json.loads(connection.execute("SELECT spec_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()["spec_json"]).get("source_inputs") else "not_requested",
+                 "pending" if source_cache_cleanup else "not_requested",
                  cleanup_status, cleanup_error,
                  now, job_id, node_id),
             )
@@ -672,7 +680,11 @@ class JobQueue:
                 ):
                     references.append({"job_id": row["job_id"], "reason": "active path reference"})
                     continue
-            for source in spec.get("source_inputs", []):
+            workspace = spec.get("source_workspace")
+            source_paths = list(spec.get("source_inputs", []))
+            if isinstance(workspace, dict):
+                source_paths.append(workspace)
+            for source in source_paths:
                 if not isinstance(source, dict) or source.get("node_id") != node_id:
                     continue
                 source_path = source.get("path")
@@ -818,8 +830,14 @@ class JobQueue:
                     "UPDATE cache_leases SET state='released',released_at=? WHERE job_id=? AND state='active'",
                     (now, job_id),
                 )
-                spec_row = connection.execute("SELECT spec_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-                if json.loads(spec_row["spec_json"]).get("source_inputs"):
+                spec_row = connection.execute(
+                    "SELECT spec_json,assigned_node FROM jobs WHERE job_id=?", (job_id,),
+                ).fetchone()
+                spec = json.loads(spec_row["spec_json"])
+                workspace = spec.get("source_workspace")
+                if spec.get("source_inputs") or (
+                    isinstance(workspace, dict) and workspace.get("node_id") != spec_row["assigned_node"]
+                ):
                     connection.execute(
                         "UPDATE jobs SET source_input_cleanup_status='pending' WHERE job_id=?",
                         (job_id,),
@@ -932,6 +950,24 @@ def _validate_spec(spec):
         or not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", git_revision)
     ):
         raise ValueError("git_revision must be a full Git commit ID")
+    working_directory = spec.get("working_directory")
+    source_workspace = spec.get("source_workspace")
+    if source_workspace is None:
+        if working_directory is not None and (
+            not isinstance(working_directory, str) or not Path(working_directory).is_absolute()
+        ):
+            raise ValueError("working_directory must be absolute")
+    else:
+        if working_directory is not None:
+            raise ValueError("Set source_workspace or working_directory, not both")
+        if (not isinstance(source_workspace, dict)
+                or set(source_workspace) != {"path", "node_id"}
+                or not isinstance(source_workspace.get("path"), str)
+                or not Path(source_workspace["path"]).is_absolute()
+                or not isinstance(source_workspace.get("node_id"), str)):
+            raise ValueError("source_workspace must be resolved to an absolute path and node_id before queue insertion")
+        if git_revision is None:
+            raise ValueError("source_workspace requires a full git_revision commit ID")
     resources = spec.get("resources", {})
     if not isinstance(resources, dict):
         raise ValueError("resources must be an object")

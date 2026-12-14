@@ -745,10 +745,21 @@
       .split(',')
       .map(value => value.trim())
       .filter(Boolean);
+    const sourceWorkspace = String(form.get('source_workspace') || '').trim();
+    const sourceNodeId = String(form.get('source_node_id') || '').trim();
+    const workingDirectory = String(form.get('working_directory') || '').trim();
+    const gitRevision = String(form.get('git_revision') || '').trim();
+    if (Boolean(sourceWorkspace) === Boolean(workingDirectory)) {
+      $('#form-error').textContent = '请填写代码仓库路径或已有运行目录中的一项';
+      return;
+    }
+    if (sourceWorkspace && !/^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/.test(gitRevision)) {
+      $('#form-error').textContent = '代码仓库模式需要填写完整的 Git commit ID';
+      return;
+    }
     const body = {
       name: form.get('name'),
       priority: Number(form.get('priority') || 0),
-      working_directory: form.get('working_directory'),
       command,
       resources,
       project: form.get('project') || null,
@@ -756,6 +767,15 @@
       outputs: relativePaths(form.get('outputs')),
       cleanup_paths: relativePaths(form.get('cleanup_paths')),
     };
+    if (sourceWorkspace) {
+      body.source_workspace = sourceNodeId
+        ? { path: sourceWorkspace, node_id: sourceNodeId }
+        : sourceWorkspace;
+      body.git_revision = gitRevision;
+    } else {
+      body.working_directory = workingDirectory;
+      if (gitRevision) body.git_revision = gitRevision;
+    }
     const rawSourceInputs = String(form.get('source_inputs') || '').trim();
     if (rawSourceInputs) {
       try {
